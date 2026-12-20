@@ -20,6 +20,7 @@ from app.core.ingestion import (
     extract_single_page,
     is_supported_file,
     open_as_pdf_document,
+    summarize_exception,
 )
 from app.core.logo_matcher import LogoMatcher
 from app.core.models import (
@@ -237,13 +238,19 @@ class AnonymizerPipeline:
                 cancel_check=cancel_check,
             )
             if active_logos and not (cancel_check is not None and cancel_check()):
-                logo_matches = self.logo_matcher.find_matches_in_doc(
-                    doc,
-                    pages,
-                    active_logos,
-                    on_page_progress=_ocr_cb,
-                    cancel_check=cancel_check,
-                )
+                healthy_pages = [p for p in pages if not p.error_message]
+                if healthy_pages:
+                    try:
+                        logo_matches = self.logo_matcher.find_matches_in_doc(
+                            doc,
+                            healthy_pages,
+                            active_logos,
+                            on_page_progress=_ocr_cb,
+                            cancel_check=cancel_check,
+                        )
+                    except Exception:
+                        # Never fail the entire document if visual logo matching throws on a weird page
+                        logo_matches = []
         finally:
             doc.close()
 
@@ -254,7 +261,12 @@ class AnonymizerPipeline:
                 break
             if on_progress is not None:
                 on_progress("detect", idx, n_pages)
-            all_matches.extend(self._detect_page_matches(page, policy=policy))
+            if page.error_message:
+                continue
+            try:
+                all_matches.extend(self._detect_page_matches(page, policy=policy))
+            except Exception as exc:
+                page.error_message = summarize_exception(exc)
         all_matches.extend(logo_matches)
         all_matches.sort(key=lambda m: (m.page_index, m.start_char))
 
@@ -280,25 +292,34 @@ class AnonymizerPipeline:
                 break
             if on_progress is not None:
                 on_progress("detect", idx, n_pages)
-            fresh_matches.extend(self._detect_page_matches(page, policy=policy))
+            if page.error_message:
+                continue
+            try:
+                fresh_matches.extend(self._detect_page_matches(page, policy=policy))
+            except Exception as exc:
+                page.error_message = summarize_exception(exc)
 
         active_logos = [t for t in policy.logo_templates if t.enabled and t.image_b64]
-        if active_logos and analysis.input_path.exists() and not (cancel_check is not None and cancel_check()):
+        healthy_pages = [p for p in analysis.pages if not p.error_message]
+        if active_logos and healthy_pages and analysis.input_path.exists() and not (cancel_check is not None and cancel_check()):
             doc = open_as_pdf_document(analysis.input_path)
             try:
                 def _logo_cb(done_p: int, tot_p: int, stage: str) -> None:
                     if on_progress is not None:
                         on_progress(stage, done_p, tot_p)
 
-                fresh_matches.extend(
-                    self.logo_matcher.find_matches_in_doc(
-                        doc,
-                        analysis.pages,
-                        active_logos,
-                        on_page_progress=_logo_cb,
-                        cancel_check=cancel_check,
+                try:
+                    fresh_matches.extend(
+                        self.logo_matcher.find_matches_in_doc(
+                            doc,
+                            healthy_pages,
+                            active_logos,
+                            on_page_progress=_logo_cb,
+                            cancel_check=cancel_check,
+                        )
                     )
-                )
+                except Exception:
+                    pass
             finally:
                 doc.close()
 
@@ -536,6 +557,85 @@ class AnonymizerPipeline:
         )
         return analysis.pages[page_index], cnt
 
+    def retry_failed_pages(
+        self,
+        analysis: DocumentAnalysis,
+        policy: PolicyConfig,
+        page_indices: Optional[list[int]] = None,
+        use_safe_cpu_mode: bool = True,
+        on_progress: Optional[Callable[[int, int, int, str], None]] = None,
+    ) -> tuple[int, int]:
+        """Retry OCR & detection ONLY on failed (or explicitly requested) pages without touching healthy pages.
+
+        Returns (recovered_count, still_failed_count).
+        """
+        self.configure_from_policy(policy)
+        if page_indices is None:
+            targets = [p.page_index for p in analysis.pages if p.error_message]
+        else:
+            targets = sorted({i for i in page_indices if 0 <= i < len(analysis.pages)})
+        if not targets:
+            return 0, 0
+
+        total_steps = len(targets) * 2
+        completed = 0
+        target_set = set(targets)
+        recovered = 0
+        still_failed = 0
+        fresh_matches: list[DetectionMatch] = []
+        retry_dpi = min(int(policy.ocr_dpi), 150) if use_safe_cpu_mode else int(policy.ocr_dpi)
+
+        doc = open_as_pdf_document(analysis.input_path)
+        try:
+            for p_idx in targets:
+                old_page = analysis.pages[p_idx]
+                rot = int(getattr(old_page, "rotation", 0)) % 360
+                if on_progress is not None:
+                    on_progress(completed, total_steps, p_idx, "ocr")
+                updated = extract_single_page(
+                    doc,
+                    page_idx=p_idx,
+                    ocr_engine=self.ocr_engine,
+                    ocr_dpi=retry_dpi,
+                    force_ocr=False,
+                    extra_rotation=rot,
+                    force_cpu=use_safe_cpu_mode,
+                    isolate_errors=True,
+                )
+                analysis.pages[p_idx] = updated
+                completed += 1
+
+                if on_progress is not None:
+                    on_progress(completed, total_steps, p_idx, "detect")
+                if updated.error_message:
+                    still_failed += 1
+                else:
+                    try:
+                        fresh_matches.extend(self._detect_page_matches(updated, policy=policy))
+                        if policy.logo_templates:
+                            try:
+                                fresh_matches.extend(
+                                    self.logo_matcher.find_matches_on_page(doc, updated, policy.logo_templates)
+                                )
+                            except Exception:
+                                pass
+                        recovered += 1
+                    except Exception as exc:
+                        updated.error_message = summarize_exception(exc)
+                        still_failed += 1
+                completed += 1
+                if on_progress is not None:
+                    on_progress(completed, total_steps, p_idx, "done")
+        finally:
+            doc.close()
+
+        # Preserve manual user boxes on retried pages + all matches on untouched pages
+        kept = [m for m in analysis.matches if (m.page_index not in target_set) or m.manual]
+        kept.extend(fresh_matches)
+        kept.sort(key=lambda m: (m.page_index, m.start_char))
+        analysis.matches = kept
+        return recovered, still_failed
+
     def analyze_for_review(
         self,
         input_path: Path,
@@ -554,11 +654,11 @@ class AnonymizerPipeline:
             )
         except DocumentNeedsReviewError as exc:
             result.status = "needs_review"
-            result.review_reasons.append(str(exc))
+            result.review_reasons.append(summarize_exception(exc))
             return result, None
         except Exception as exc:
             result.status = "error"
-            result.error_message = str(exc)
+            result.error_message = summarize_exception(exc)
             return result, None
 
         self._populate_result_counts(result, analysis, policy)
@@ -664,7 +764,7 @@ class AnonymizerPipeline:
             return result
         except Exception as exc:
             result.status = "error"
-            result.error_message = str(exc)
+            result.error_message = summarize_exception(exc)
             return result
         finally:
             doc.close()
@@ -739,13 +839,21 @@ class AnonymizerPipeline:
         result.counts_by_type = counts
 
         result.review_reasons = []
+        failed_pages = [p for p in pages if p.error_message]
+        if failed_pages:
+            nums = ", ".join(str(p.page_index + 1) for p in failed_pages[:6])
+            suffix = "…" if len(failed_pages) > 6 else ""
+            first_err = failed_pages[0].error_message or ""
+            result.review_reasons.append(
+                f"{len(failed_pages)} page(s) failed (p. {nums}{suffix}): {first_err}"
+            )
         if result.min_ocr_confidence < policy.ocr_low_confidence_threshold:
             result.review_reasons.append(
                 f"Low OCR confidence ({result.min_ocr_confidence:.0%} < {policy.ocr_low_confidence_threshold:.0%})"
             )
         if result.flagged_count > 0:
             result.review_reasons.append(f"{result.flagged_count} flagged sentence(s) awaiting approval")
-        if all(not p.text.strip() for p in pages):
+        if all(not p.text.strip() for p in pages) and not failed_pages:
             result.review_reasons.append("No text detected on any page (blank or unreadable scan)")
 
 

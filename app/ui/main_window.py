@@ -177,6 +177,7 @@ class QueuedScanJob:
     session_name: str
     reanalyze_cached_only: bool = False
     open_review_after: bool = True
+    retry_rows: Optional[list[int]] = None
 
 
 class SessionScanWorker(QThread):
@@ -195,6 +196,7 @@ class SessionScanWorker(QThread):
         effective_policy: PolicyConfig,
         reanalyze_cached_only: bool = False,
         open_review_after: bool = True,
+        retry_rows: Optional[list[int]] = None,
     ) -> None:
         super().__init__()
         self.session_id = session_id
@@ -203,6 +205,7 @@ class SessionScanWorker(QThread):
         self._policy = effective_policy
         self._reanalyze_cached_only = reanalyze_cached_only
         self._open_review_after = open_review_after
+        self._retry_rows = sorted({r for r in (retry_rows or []) if 0 <= r < len(docs)}) if retry_rows else None
         self._cancelled = False
         self._progress_lock = threading.Lock()
 
@@ -216,13 +219,16 @@ class SessionScanWorker(QThread):
         return max(0, min(1000, int(round(total_frac * 1000.0))))
 
     def run(self) -> None:
-        work_indices: list[int] = []
-        for idx, sdoc in enumerate(self._docs):
-            if sdoc.pages:
-                if self._reanalyze_cached_only:
+        if self._retry_rows is not None:
+            work_indices = list(self._retry_rows)
+        else:
+            work_indices = []
+            for idx, sdoc in enumerate(self._docs):
+                if sdoc.pages:
+                    if self._reanalyze_cached_only:
+                        work_indices.append(idx)
+                elif not self._reanalyze_cached_only:
                     work_indices.append(idx)
-            elif not self._reanalyze_cached_only:
-                work_indices.append(idx)
 
         total_work = len(work_indices)
         if total_work == 0:
@@ -267,7 +273,42 @@ class SessionScanWorker(QThread):
                 self.file_stage_progress.emit(self.session_id, idx, stage, cur, tot, fname, permille)
 
             t0 = time.perf_counter()
-            if self._reanalyze_cached_only:
+            if self._retry_rows is not None and sdoc.pages and any(p.error_message for p in sdoc.pages):
+                # Retry ONLY the failed pages in safe CPU mode while preserving all healthy pages!
+                analysis = DocumentAnalysis(
+                    input_path=fpath,
+                    pages=[p.model_copy(deep=True) for p in sdoc.pages],
+                    matches=[m.model_copy(deep=True) for m in sdoc.matches],
+                )
+                self._pipeline.retry_failed_pages(
+                    analysis,
+                    self._policy,
+                    page_indices=None,
+                    use_safe_cpu_mode=True,
+                    on_progress=lambda done, tot, _p, st: _on_prog(st, done, max(1, tot)),
+                )
+                if self._cancelled:
+                    return
+                res = sdoc.result.model_copy(deep=True)
+                self._pipeline._populate_result_counts(res, analysis, self._policy)
+                res.error_message = None
+                res.status = "needs_review" if res.review_reasons else "ready_for_review"
+                dur = round(time.perf_counter() - t0, 3)
+            elif self._retry_rows is not None:
+                # Full document retry in safe CPU mode (150 DPI, GPU disabled)
+                safe_pol = self._policy.model_copy(deep=True)
+                safe_pol.use_gpu_acceleration = False
+                safe_pol.ocr_dpi = min(int(safe_pol.ocr_dpi), 150)
+                res, analysis = self._pipeline.analyze_for_review(
+                    fpath,
+                    policy=safe_pol,
+                    on_progress=_on_prog,
+                    cancel_check=lambda: self._cancelled,
+                )
+                if self._cancelled:
+                    return
+                dur = round(time.perf_counter() - t0, 3)
+            elif self._reanalyze_cached_only:
                 analysis = DocumentAnalysis(
                     input_path=fpath,
                     pages=sdoc.pages,
@@ -639,7 +680,7 @@ class MainWindow(QMainWindow):
             self._table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self._table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         self._table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        self._table.setColumnWidth(6, 92)
+        self._table.setColumnWidth(6, 122)
         self._table.doubleClicked.connect(self._open_review_selected)
         self._table.selectionModel().selectionChanged.connect(self._update_action_buttons)
         self._table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -1348,20 +1389,40 @@ class MainWindow(QMainWindow):
         self._table.setItem(row, 3, QTableWidgetItem(str(res.redacted_spans_count) if res.page_count else "—"))
         self._table.setItem(row, 4, QTableWidgetItem(str(res.dropped_sentences_count) if res.page_count else "—"))
 
-        notes = "; ".join(res.review_reasons) if res.review_reasons else (res.error_message or ("OK" if res.page_count else "—"))
-        self._table.setItem(row, 5, QTableWidgetItem(notes))
-
-        # Column 6: Clean uniform icon actions (Review eye icon + Remove trash icon)
-        has_pages = (
-            self._active_session is not None
-            and 0 <= row < len(self._active_session.documents)
-            and bool(self._active_session.documents[row].pages)
+        notes = (
+            "; ".join(res.review_reasons)
+            if res.review_reasons
+            else (res.error_message or ("OK" if res.page_count else "—"))
         )
+        notes_item = QTableWidgetItem(notes)
+        if res.error_message or res.review_reasons:
+            notes_item.setToolTip(notes)
+            if res.status == "error":
+                notes_item.setForeground(QColor("#fca5a5"))
+        self._table.setItem(row, 5, notes_item)
+
+        # Column 6: Clean uniform icon actions (Review eye icon + optional Retry + Remove trash icon)
+        sdoc = (
+            self._active_session.documents[row]
+            if self._active_session is not None and 0 <= row < len(self._active_session.documents)
+            else None
+        )
+        has_pages = bool(sdoc and sdoc.pages)
+        has_failed_pages = bool(sdoc and any(p.error_message for p in sdoc.pages))
+        can_retry = bool(
+            sdoc
+            and (
+                has_failed_pages
+                or res.status == "error"
+                or (res.status == "needs_review" and not has_pages)
+            )
+        )
+
         act_wrap = QWidget()
         act_wrap.setStyleSheet("background: transparent;")
         act_lay = QHBoxLayout(act_wrap)
         act_lay.setContentsMargins(6, 2, 6, 2)
-        act_lay.setSpacing(6)
+        act_lay.setSpacing(5)
         act_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         if has_pages:
@@ -1374,6 +1435,21 @@ class MainWindow(QMainWindow):
             btn_rev.setToolTip(tr("Review document"))
             btn_rev.clicked.connect(lambda _=False, r=row: self._open_review_studio(start_row=r))
             act_lay.addWidget(btn_rev)
+
+        if can_retry:
+            btn_retry = QPushButton("↻")
+            btn_retry.setObjectName("iconBtn")
+            btn_retry.setFixedSize(30, 30)
+            btn_retry.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_retry.setToolTip(
+                tr("Retry failed page(s) in safe CPU mode")
+                if has_failed_pages
+                else tr("Retry reading this document in safe CPU mode")
+            )
+            btn_retry.clicked.connect(
+                lambda _=False, r=row: QTimer.singleShot(0, lambda idx=r: self._retry_rows([idx]))
+            )
+            act_lay.addWidget(btn_retry)
 
         btn_del = QPushButton("")
         btn_del.setObjectName("iconBtn")
@@ -1471,11 +1547,50 @@ class MainWindow(QMainWindow):
             open_review_after=False,
         )
 
+    def _retry_rows(self, rows: list[int]) -> None:
+        if self._active_session is None or not rows:
+            return
+        if self._is_session_running(self._active_session.id):
+            return
+        self._enqueue_or_start_job(
+            session=self._active_session,
+            reanalyze_cached_only=False,
+            open_review_after=False,
+            retry_rows=rows,
+        )
+
+    def _show_error_details_dialog(self, row: int) -> None:
+        if self._active_session is None or not (0 <= row < len(self._active_session.documents)):
+            return
+        sdoc = self._active_session.documents[row]
+        fname = Path(sdoc.input_path).name
+        details: list[str] = []
+        if sdoc.result.error_message:
+            details.append(sdoc.result.error_message)
+        for reason in sdoc.result.review_reasons:
+            if reason not in details:
+                details.append(reason)
+        for p in sdoc.pages:
+            if p.error_message:
+                details.append(tr("Page {p}: {msg}", p=p.page_index + 1, msg=p.error_message))
+        body = "\n".join(f"• {d}" for d in details) if details else tr("No detailed error message recorded.")
+
+        msg = QMessageBox(self)
+        msg.setWindowTitle(tr("Document Read Error"))
+        msg.setIcon(QMessageBox.Icon.Warning)
+        msg.setText(tr("Could not fully read \"{name}\":\n\n{body}", name=fname, body=body))
+        btn_retry = msg.addButton(tr("↻ Retry (Safe CPU Mode)"), QMessageBox.ButtonRole.ActionRole)
+        msg.addButton(tr("Close"), QMessageBox.ButtonRole.RejectRole)
+        msg.exec()
+        if msg.clickedButton() == btn_retry:
+            self._retry_rows([row])
+
     def _enqueue_or_start_job(
         self,
         session: SessionData,
         reanalyze_cached_only: bool,
         open_review_after: bool,
+        retry_rows: Optional[list[int]] = None,
     ) -> None:
         """Start scanning immediately if idle, or append to the multi-session processing queue."""
         if self._is_session_running(session.id):
@@ -1495,6 +1610,7 @@ class MainWindow(QMainWindow):
             session_name=session.name,
             reanalyze_cached_only=reanalyze_cached_only,
             open_review_after=open_review_after,
+            retry_rows=list(retry_rows) if retry_rows else None,
         )
         if self._any_scan_running():
             self._scan_queue.append(job)
@@ -1528,11 +1644,14 @@ class MainWindow(QMainWindow):
 
         job.session_name = session_data.name
         effective_policy = build_effective_policy(self._global_policy, session_data)
-        work_count = sum(
-            1
-            for d in session_data.documents
-            if (bool(d.pages) if job.reanalyze_cached_only else (not d.pages))
-        )
+        if job.retry_rows:
+            work_count = sum(1 for r in job.retry_rows if 0 <= r < len(session_data.documents))
+        else:
+            work_count = sum(
+                1
+                for d in session_data.documents
+                if (bool(d.pages) if job.reanalyze_cached_only else (not d.pages))
+            )
         if work_count == 0:
             self._start_next_queued_job()
             return
@@ -1557,6 +1676,7 @@ class MainWindow(QMainWindow):
             effective_policy=effective_policy,
             reanalyze_cached_only=job.reanalyze_cached_only,
             open_review_after=job.open_review_after,
+            retry_rows=job.retry_rows,
         )
         self._worker.file_started.connect(self._on_file_started)
         self._worker.file_stage_progress.connect(self._on_file_stage_progress)
@@ -1916,35 +2036,70 @@ class MainWindow(QMainWindow):
             clicked_row = self._table.rowAt(pos.y())
             if clicked_row >= 0:
                 rows = [clicked_row]
-        scanned_rows = [
-            r for r in rows
-            if 0 <= r < len(self._active_session.documents) and self._active_session.documents[r].pages
+        valid_rows = [r for r in rows if 0 <= r < len(self._active_session.documents)]
+        if not valid_rows:
+            return
+        scanned_rows = [r for r in valid_rows if self._active_session.documents[r].pages]
+        retryable_rows = [
+            r
+            for r in valid_rows
+            if (
+                any(p.error_message for p in self._active_session.documents[r].pages)
+                or self._active_session.documents[r].result.status == "error"
+                or (
+                    self._active_session.documents[r].result.status == "needs_review"
+                    and not self._active_session.documents[r].pages
+                )
+            )
         ]
-        if not scanned_rows:
+        if not scanned_rows and not retryable_rows:
             return
 
         menu = QMenu(self)
         act_review = menu.addAction(tr("Review Document")) if len(scanned_rows) == 1 else None
-        act_approve = menu.addAction(
-            tr("Approve Selected ({n})", n=len(scanned_rows)) if len(scanned_rows) > 1 else tr("Approve Document")
-        )
-        act_unapprove = menu.addAction(
-            tr("Mark Selected as Pending ({n})", n=len(scanned_rows))
-            if len(scanned_rows) > 1
-            else tr("Mark as Pending")
-        )
+        act_retry = None
+        if retryable_rows and not self._is_session_running(self._active_session.id):
+            act_retry = menu.addAction(
+                tr("↻ Retry Selected ({n}) (Safe CPU Mode)", n=len(retryable_rows))
+                if len(retryable_rows) > 1
+                else tr("↻ Retry Failed Pages / Document (Safe CPU Mode)")
+            )
+        act_err = None
+        if len(valid_rows) == 1:
+            d0 = self._active_session.documents[valid_rows[0]]
+            if d0.result.error_message or d0.result.review_reasons or any(p.error_message for p in d0.pages):
+                act_err = menu.addAction(tr("View Error Details..."))
+
+        act_approve = None
+        act_unapprove = None
+        if scanned_rows:
+            if act_retry is not None or act_err is not None:
+                menu.addSeparator()
+            act_approve = menu.addAction(
+                tr("Approve Selected ({n})", n=len(scanned_rows)) if len(scanned_rows) > 1 else tr("Approve Document")
+            )
+            act_unapprove = menu.addAction(
+                tr("Mark Selected as Pending ({n})", n=len(scanned_rows))
+                if len(scanned_rows) > 1
+                else tr("Mark as Pending")
+            )
+
         chosen = menu.exec(self._table.viewport().mapToGlobal(pos))
         if chosen is None:
             return
         if act_review is not None and chosen == act_review:
             self._open_review_studio(start_row=scanned_rows[0])
-        elif chosen == act_approve:
+        elif act_retry is not None and chosen == act_retry:
+            self._retry_rows(retryable_rows)
+        elif act_err is not None and chosen == act_err:
+            self._show_error_details_dialog(valid_rows[0])
+        elif act_approve is not None and chosen == act_approve:
             for r in scanned_rows:
                 res = self._active_session.documents[r].result
                 if res.status != "redacted":
                     res.status = "approved"
             self._save_active_session()
-        elif chosen == act_unapprove:
+        elif act_unapprove is not None and chosen == act_unapprove:
             for r in scanned_rows:
                 res = self._active_session.documents[r].result
                 res.status = "needs_review" if res.review_reasons else "ready_for_review"
@@ -2003,8 +2158,13 @@ class MainWindow(QMainWindow):
         if self._active_session is None:
             return
         row = self._table.currentRow()
-        if 0 <= row < len(self._active_session.documents) and self._active_session.documents[row].pages:
+        if not (0 <= row < len(self._active_session.documents)):
+            return
+        sdoc = self._active_session.documents[row]
+        if sdoc.pages:
             self._open_review_studio(start_row=row)
+        elif sdoc.result.status in ("error", "needs_review"):
+            self._show_error_details_dialog(row)
 
     def _open_review_studio(self, start_row: int) -> None:
         if self._active_session is None:

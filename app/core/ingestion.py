@@ -77,6 +77,74 @@ def open_as_pdf_document(input_path: Path) -> fitz.Document:
     raise DocumentNeedsReviewError(f"Unsupported file format: {suffix}")
 
 
+def summarize_exception(exc: Exception, max_len: int = 180) -> str:
+    """Turn a raw Python/ONNX/PyMuPDF exception (which may contain a multi-line traceback) into a concise 1-line reason."""
+    raw = str(exc).strip()
+    if not raw:
+        return exc.__class__.__name__
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    # Prefer the last non-traceback line (usually the real root cause from RapidOCR/ONNXRuntimeError).
+    chosen = lines[-1] if lines else raw
+    for ln in reversed(lines):
+        if not ln.startswith("File ") and not ln.startswith("^"):
+            chosen = ln
+            break
+    if len(chosen) > max_len:
+        chosen = chosen[: max_len - 1].rstrip() + "…"
+    return chosen
+
+
+def _render_page_rgb_safe(
+    page: fitz.Page,
+    dpi: int = 200,
+    max_side_px: int = 3600,
+) -> np.ndarray:
+    """Render a PDF page to an owned RGB uint8 numpy array, capping extreme dimensions to prevent OOM."""
+    rect = page.rect
+    w_pts = max(1.0, float(rect.width))
+    h_pts = max(1.0, float(rect.height))
+    eff_dpi = float(max(72, dpi))
+    est_max_px = max(w_pts, h_pts) * (eff_dpi / 72.0)
+    if est_max_px > max_side_px:
+        eff_dpi = max(72.0, float(max_side_px) * 72.0 / max(w_pts, h_pts))
+    pix = page.get_pixmap(dpi=int(round(eff_dpi)), alpha=False)
+    return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
+
+
+def _recognize_with_safe_fallback(
+    ocr_engine: OcrEngine,
+    rgb_arr: np.ndarray,
+    width_pts: float,
+    height_pts: float,
+    force_cpu: bool = False,
+) -> tuple[str, list[WordSpan], float]:
+    """Run OCR, automatically retrying once on CPU + downscaled image if the first attempt fails."""
+    try:
+        return ocr_engine.recognize_image(
+            rgb_arr,
+            page_width_pts=width_pts,
+            page_height_pts=height_pts,
+            force_cpu=force_cpu,
+        )
+    except Exception:
+        # Automatic safe retry: downscale if large and force CPU mode
+        h, w = rgb_arr.shape[:2]
+        retry_arr = rgb_arr
+        if max(h, w) > 2200:
+            scale = 2200.0 / float(max(h, w))
+            pil_small = Image.fromarray(rgb_arr).resize(
+                (max(16, int(round(w * scale))), max(16, int(round(h * scale)))),
+                Image.Resampling.LANCZOS,
+            )
+            retry_arr = np.array(pil_small)
+        return ocr_engine.recognize_image(
+            retry_arr,
+            page_width_pts=width_pts,
+            page_height_pts=height_pts,
+            force_cpu=True,
+        )
+
+
 def extract_single_page(
     doc: fitz.Document,
     page_idx: int,
@@ -84,14 +152,19 @@ def extract_single_page(
     ocr_dpi: int = 200,
     force_ocr: bool = False,
     extra_rotation: int = 0,
+    force_cpu: bool = False,
+    isolate_errors: bool = False,
 ) -> PageContent:
     """Extract normalized PageContent for a single page, optionally applying extra_rotation (0/90/180/270)."""
-    page = doc[page_idx]
+    width_pts, height_pts = 595.0, 842.0
     norm_rot = int(extra_rotation) % 360
-    orig_rot = int(page.rotation)
-    if norm_rot:
-        page.set_rotation((orig_rot + norm_rot) % 360)
+    page = None
+    orig_rot = 0
     try:
+        page = doc[page_idx]
+        orig_rot = int(page.rotation)
+        if norm_rot:
+            page.set_rotation((orig_rot + norm_rot) % 360)
         rect = page.rect
         width_pts, height_pts = float(rect.width), float(rect.height)
 
@@ -111,17 +184,19 @@ def extract_single_page(
                 is_scanned=False,
                 ocr_confidence=1.0,
                 rotation=norm_rot,
+                error_message=None,
                 words=words,
                 sentences=sentences,
             )
 
-        # Render page to RGB image and run offline RapidOCR.
-        pix = page.get_pixmap(dpi=ocr_dpi, alpha=False)
-        pil_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-        text, words, mean_conf = ocr_engine.recognize_image(
-            pil_img,
-            page_width_pts=width_pts,
-            page_height_pts=height_pts,
+        # Render page safely to RGB array and run offline RapidOCR (with automatic safe CPU fallback).
+        rgb_arr = _render_page_rgb_safe(page, dpi=ocr_dpi)
+        text, words, mean_conf = _recognize_with_safe_fallback(
+            ocr_engine,
+            rgb_arr,
+            width_pts=width_pts,
+            height_pts=height_pts,
+            force_cpu=force_cpu,
         )
         sentences = split_sentences(text, page_index=page_idx, words=words)
         return PageContent(
@@ -132,12 +207,31 @@ def extract_single_page(
             is_scanned=True,
             ocr_confidence=mean_conf,
             rotation=norm_rot,
+            error_message=None,
             words=words,
             sentences=sentences,
         )
+    except Exception as exc:
+        if not isolate_errors:
+            raise
+        return PageContent(
+            page_index=page_idx,
+            width=width_pts,
+            height=height_pts,
+            text="",
+            is_scanned=True,
+            ocr_confidence=0.0,
+            rotation=norm_rot,
+            error_message=summarize_exception(exc),
+            words=[],
+            sentences=[],
+        )
     finally:
-        if norm_rot:
-            page.set_rotation(orig_rot)
+        if page is not None and norm_rot:
+            try:
+                page.set_rotation(orig_rot)
+            except Exception:
+                pass
 
 
 def extract_pages(
@@ -151,8 +245,8 @@ def extract_pages(
 ) -> list[PageContent]:
     """Extract normalized PageContent (text + exact word boxes + sentences) for every page.
 
-    Digital pages are extracted immediately on the PyMuPDF handle; scanned pages are rasterized
-    in bounded RAM-safe chunks and OCR'd in parallel across `ocr_engine`'s thread-safe ONNX pool.
+    Errors on any individual page are isolated into `PageContent.error_message` (after an
+    automatic safe-CPU retry) instead of killing the entire document.
     """
     total = doc.page_count
     if total == 0:
@@ -171,6 +265,7 @@ def extract_pages(
                 ocr_dpi=ocr_dpi,
                 force_ocr=force_ocr,
                 extra_rotation=0,
+                isolate_errors=True,
             )
             pages_out.append(p)
             if on_page_progress is not None:
@@ -184,23 +279,39 @@ def extract_pages(
 
     def _run_ocr_task(task: tuple[int, float, float, np.ndarray]) -> PageContent:
         p_idx, w_pts, h_pts, img_arr = task
-        text, words, mean_conf = ocr_engine.recognize_image(
-            img_arr,
-            page_width_pts=w_pts,
-            page_height_pts=h_pts,
-        )
-        sentences = split_sentences(text, page_index=p_idx, words=words)
-        return PageContent(
-            page_index=p_idx,
-            width=w_pts,
-            height=h_pts,
-            text=text,
-            is_scanned=True,
-            ocr_confidence=mean_conf,
-            rotation=0,
-            words=words,
-            sentences=sentences,
-        )
+        try:
+            text, words, mean_conf = _recognize_with_safe_fallback(
+                ocr_engine,
+                img_arr,
+                width_pts=w_pts,
+                height_pts=h_pts,
+            )
+            sentences = split_sentences(text, page_index=p_idx, words=words)
+            return PageContent(
+                page_index=p_idx,
+                width=w_pts,
+                height=h_pts,
+                text=text,
+                is_scanned=True,
+                ocr_confidence=mean_conf,
+                rotation=0,
+                error_message=None,
+                words=words,
+                sentences=sentences,
+            )
+        except Exception as exc:
+            return PageContent(
+                page_index=p_idx,
+                width=w_pts,
+                height=h_pts,
+                text="",
+                is_scanned=True,
+                ocr_confidence=0.0,
+                rotation=0,
+                error_message=summarize_exception(exc),
+                words=[],
+                sentences=[],
+            )
 
     def _flush_ocr_chunk() -> None:
         nonlocal completed_count
@@ -212,7 +323,22 @@ def extract_pages(
         with ThreadPoolExecutor(max_workers=n_threads) as pool:
             futures = {pool.submit(_run_ocr_task, task): task[0] for task in chunk}
             for fut in as_completed(futures):
-                page_obj = fut.result()
+                p_idx = futures[fut]
+                try:
+                    page_obj = fut.result()
+                except Exception as exc:
+                    page_obj = PageContent(
+                        page_index=p_idx,
+                        width=595.0,
+                        height=842.0,
+                        text="",
+                        is_scanned=True,
+                        ocr_confidence=0.0,
+                        rotation=0,
+                        error_message=summarize_exception(exc),
+                        words=[],
+                        sentences=[],
+                    )
                 results[page_obj.page_index] = page_obj
                 completed_count += 1
                 if on_page_progress is not None:
@@ -221,38 +347,55 @@ def extract_pages(
     for page_idx in range(total):
         if cancel_check is not None and cancel_check():
             break
-        page = doc[page_idx]
-        rect = page.rect
-        width_pts, height_pts = float(rect.width), float(rect.height)
+        width_pts, height_pts = 595.0, 842.0
+        try:
+            page = doc[page_idx]
+            rect = page.rect
+            width_pts, height_pts = float(rect.width), float(rect.height)
 
-        digital_words = [] if force_ocr else page.get_text("words", sort=True)
-        joined_preview = "".join(w[4] for w in digital_words)
-        has_garbled_glyphs = joined_preview.count("\ufffd") > max(3, len(joined_preview) * 0.05)
+            digital_words = [] if force_ocr else page.get_text("words", sort=True)
+            joined_preview = "".join(w[4] for w in digital_words)
+            has_garbled_glyphs = joined_preview.count("\ufffd") > max(3, len(joined_preview) * 0.05)
 
-        if not force_ocr and len(joined_preview.strip()) >= 15 and not has_garbled_glyphs:
-            text, words = _build_digital_page_text(digital_words)
-            sentences = split_sentences(text, page_index=page_idx, words=words)
+            if not force_ocr and len(joined_preview.strip()) >= 15 and not has_garbled_glyphs:
+                text, words = _build_digital_page_text(digital_words)
+                sentences = split_sentences(text, page_index=page_idx, words=words)
+                results[page_idx] = PageContent(
+                    page_index=page_idx,
+                    width=width_pts,
+                    height=height_pts,
+                    text=text,
+                    is_scanned=False,
+                    ocr_confidence=1.0,
+                    rotation=0,
+                    error_message=None,
+                    words=words,
+                    sentences=sentences,
+                )
+                completed_count += 1
+                if on_page_progress is not None:
+                    on_page_progress(completed_count, total, "extract")
+            else:
+                rgb_arr = _render_page_rgb_safe(page, dpi=ocr_dpi)
+                pending_ocr.append((page_idx, width_pts, height_pts, rgb_arr))
+                if len(pending_ocr) >= chunk_size:
+                    _flush_ocr_chunk()
+        except Exception as exc:
             results[page_idx] = PageContent(
                 page_index=page_idx,
                 width=width_pts,
                 height=height_pts,
-                text=text,
-                is_scanned=False,
-                ocr_confidence=1.0,
+                text="",
+                is_scanned=True,
+                ocr_confidence=0.0,
                 rotation=0,
-                words=words,
-                sentences=sentences,
+                error_message=summarize_exception(exc),
+                words=[],
+                sentences=[],
             )
             completed_count += 1
             if on_page_progress is not None:
-                on_page_progress(completed_count, total, "extract")
-        else:
-            # Render strictly on the PyMuPDF handle; copy RGB buffer so worker threads own it safely.
-            pix = page.get_pixmap(dpi=ocr_dpi, alpha=False)
-            rgb_arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
-            pending_ocr.append((page_idx, width_pts, height_pts, rgb_arr))
-            if len(pending_ocr) >= chunk_size:
-                _flush_ocr_chunk()
+                on_page_progress(completed_count, total, "ocr")
 
     if not (cancel_check is not None and cancel_check()):
         _flush_ocr_chunk()

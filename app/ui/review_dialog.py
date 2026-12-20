@@ -455,6 +455,50 @@ class PageRotateWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class PageRetryWorker(QThread):
+    """Background worker that retries OCR + PII detection on failed page(s) in safe CPU mode."""
+
+    progress = Signal(int, int, int, str)  # completed_steps, total_steps, page_index, stage
+    finished_ok = Signal(list, list, int, int)  # updated_pages, updated_matches, recovered, still_failed
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        pipeline: AnonymizerPipeline,
+        analysis: DocumentAnalysis,
+        page_indices: list[int],
+        policy: PolicyConfig,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._pipeline = pipeline
+        self._working_analysis = DocumentAnalysis(
+            input_path=analysis.input_path,
+            pages=[p.model_copy(deep=True) for p in analysis.pages],
+            matches=[m.model_copy(deep=True) for m in analysis.matches],
+        )
+        self._page_indices = list(page_indices)
+        self._policy = policy
+
+    def run(self) -> None:
+        try:
+            recovered, still_failed = self._pipeline.retry_failed_pages(
+                analysis=self._working_analysis,
+                policy=self._policy,
+                page_indices=self._page_indices,
+                use_safe_cpu_mode=True,
+                on_progress=lambda done, total, p_idx, stage: self.progress.emit(done, total, p_idx, stage),
+            )
+            self.finished_ok.emit(
+                self._working_analysis.pages,
+                self._working_analysis.matches,
+                recovered,
+                still_failed,
+            )
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class InteractivePageCanvas(QWidget):
     """Interactive PDF page canvas: click selects (shows resize handles), drag moves/resizes/draws, right-click menu."""
 
@@ -1029,8 +1073,9 @@ class ReviewStudioDialog(QDialog):
         self._search_hits: list[tuple[int, int, int, list[BoundingBox], str]] = []
         self._search_cursor: int = -1
 
-        # Background page rotation + re-OCR worker
+        # Background page rotation + re-OCR worker & failed-page retry worker
         self._rotate_worker: Optional[PageRotateWorker] = None
+        self._retry_worker: Optional[PageRetryWorker] = None
         self._pending_rotate_snapshot: Optional[tuple[list[PageContent], list[DetectionMatch], Optional[str]]] = None
 
         assets = get_assets_dir()
@@ -1127,6 +1172,8 @@ class ReviewStudioDialog(QDialog):
     def closeEvent(self, event) -> None:  # type: ignore[override]
         if self._rotate_worker is not None and self._rotate_worker.isRunning():
             self._rotate_worker.wait(5000)
+        if self._retry_worker is not None and self._retry_worker.isRunning():
+            self._retry_worker.wait(5000)
         self._flush_current_doc_analytics(event_type="document_reviewed")
         for doc in self._doc_cache.values():
             try:
@@ -1142,7 +1189,9 @@ class ReviewStudioDialog(QDialog):
         return bool(self._batch_rows) and self._current_row in self._approved_rows
 
     def _is_rotating(self) -> bool:
-        return self._rotate_worker is not None and self._rotate_worker.isRunning()
+        return (self._rotate_worker is not None and self._rotate_worker.isRunning()) or (
+            self._retry_worker is not None and self._retry_worker.isRunning()
+        )
 
     def _stats_for(self, row_idx: int) -> dict[str, int]:
         return self._doc_edit_stats.setdefault(
@@ -1412,6 +1461,38 @@ class ReviewStudioDialog(QDialog):
         lock_lay.addStretch(1)
         self._lock_banner.setVisible(False)
         center_lay.addWidget(self._lock_banner)
+
+        # Per-page error banner with 1-click Retry (safe CPU mode) whenever 1+ pages failed OCR/detection
+        self._page_error_banner = QFrame()
+        self._page_error_banner.setStyleSheet(
+            "QFrame { background-color: #2b1a12; border: 1px solid #b45309; border-radius: 6px; }"
+        )
+        perr_lay = QHBoxLayout(self._page_error_banner)
+        perr_lay.setContentsMargins(10, 6, 10, 6)
+        perr_lay.setSpacing(8)
+        self._lbl_page_error = QLabel("")
+        self._lbl_page_error.setStyleSheet(
+            "color: #fcd34d; font-size: 12px; font-weight: 500; border: none; background: transparent;"
+        )
+        self._lbl_page_error.setWordWrap(True)
+        self._btn_jump_failed = QPushButton(tr("Go to Failed Page"))
+        self._btn_jump_failed.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_jump_failed.clicked.connect(self._jump_to_next_failed_page)
+        self._btn_retry_page = QPushButton(tr("↻ Retry This Page"))
+        self._btn_retry_page.setObjectName("primaryBtn")
+        self._btn_retry_page.setToolTip(tr("Retry OCR on this page in safe CPU mode (150 DPI)"))
+        self._btn_retry_page.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_retry_page.clicked.connect(lambda: self._start_page_retry([self._current_page]))
+        self._btn_retry_all_failed = QPushButton(tr("↻ Retry All Failed"))
+        self._btn_retry_all_failed.setToolTip(tr("Retry OCR on all failed pages in this document in safe CPU mode"))
+        self._btn_retry_all_failed.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_retry_all_failed.clicked.connect(self._retry_all_failed_pages)
+        perr_lay.addWidget(self._lbl_page_error, 1)
+        perr_lay.addWidget(self._btn_jump_failed)
+        perr_lay.addWidget(self._btn_retry_page)
+        perr_lay.addWidget(self._btn_retry_all_failed)
+        self._page_error_banner.setVisible(False)
+        center_lay.addWidget(self._page_error_banner)
 
         # Inline progress banner shown while rotating & re-OCR'ing pages
         self._progress_frame = QFrame()
@@ -1795,13 +1876,20 @@ class ReviewStudioDialog(QDialog):
         cache_key = (self._current_row, self._current_page, self._zoom_dpi, extra_rot)
         pm = self._pixmap_cache.get(cache_key)
         if pm is None:
-            pdf_page = self._open_doc[self._current_page]
-            pix = pdf_page.get_pixmap(dpi=self._zoom_dpi, alpha=False)
-            qimg = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
-            pm = QPixmap.fromImage(qimg.copy())
+            try:
+                pdf_page = self._open_doc[self._current_page]
+                pix = pdf_page.get_pixmap(dpi=self._zoom_dpi, alpha=False)
+                qimg = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
+                pm = QPixmap.fromImage(qimg.copy())
+            except Exception:
+                # Fallback placeholder if a corrupted PDF page cannot be rasterized
+                pm = QPixmap(600, 800)
+                pm.fill(QColor("#1e293b"))
             if len(self._pixmap_cache) >= self._max_cached_pixmaps:
                 self._pixmap_cache.pop(next(iter(self._pixmap_cache)))
             self._pixmap_cache[cache_key] = pm
+
+        self._update_page_error_banner()
 
         page_matches = [m for m in analysis.matches if m.page_index == self._current_page]
         self._canvas.set_page_data(
@@ -2850,6 +2938,178 @@ class ReviewStudioDialog(QDialog):
             self,
             tr("Page Rotation Failed"),
             tr("Could not rotate this page:\n{exc}", exc=error_msg),
+        )
+
+    # ------------------------------------------------------------------
+    # Per-Page Error Banner & Retry Failed Pages (Safe CPU Mode)
+    # ------------------------------------------------------------------
+
+    def _update_page_error_banner(self) -> None:
+        analysis = self._current_analysis
+        failed_indices = [p.page_index for p in analysis.pages if p.error_message]
+        if not failed_indices:
+            self._page_error_banner.setVisible(False)
+            return
+
+        locked = self._is_current_doc_locked()
+        busy = self._is_rotating()
+        cur_page = analysis.pages[self._current_page]
+        self._page_error_banner.setVisible(True)
+
+        if cur_page.error_message:
+            self._lbl_page_error.setText(
+                tr(
+                    "⚠ Page {p} could not be read automatically: {reason}",
+                    p=self._current_page + 1,
+                    reason=cur_page.error_message,
+                )
+            )
+            self._btn_jump_failed.setVisible(len(failed_indices) > 1)
+            self._btn_retry_page.setVisible(True)
+            self._btn_retry_page.setEnabled(not locked and not busy)
+            self._btn_retry_all_failed.setVisible(len(failed_indices) > 1)
+            self._btn_retry_all_failed.setText(tr("↻ Retry All Failed ({n})", n=len(failed_indices)))
+            self._btn_retry_all_failed.setEnabled(not locked and not busy)
+        else:
+            nums = ", ".join(str(i + 1) for i in failed_indices[:6])
+            if len(failed_indices) > 6:
+                nums += "…"
+            self._lbl_page_error.setText(
+                tr(
+                    "⚠ {n} page(s) in this document had read errors (p. {pages}). Other pages are ready.",
+                    n=len(failed_indices),
+                    pages=nums,
+                )
+            )
+            self._btn_jump_failed.setVisible(True)
+            self._btn_jump_failed.setEnabled(not busy)
+            self._btn_retry_page.setVisible(False)
+            self._btn_retry_all_failed.setVisible(True)
+            self._btn_retry_all_failed.setText(tr("↻ Retry All Failed ({n})", n=len(failed_indices)))
+            self._btn_retry_all_failed.setEnabled(not locked and not busy)
+
+    def _jump_to_next_failed_page(self) -> None:
+        failed_indices = [p.page_index for p in self._current_analysis.pages if p.error_message]
+        if not failed_indices:
+            return
+        for idx in failed_indices:
+            if idx > self._current_page:
+                self._current_page = idx
+                self._selected_match_id = None
+                self._render_page_and_table()
+                return
+        self._current_page = failed_indices[0]
+        self._selected_match_id = None
+        self._render_page_and_table()
+
+    def _retry_all_failed_pages(self) -> None:
+        failed_indices = [p.page_index for p in self._current_analysis.pages if p.error_message]
+        if failed_indices:
+            self._start_page_retry(failed_indices)
+
+    def _start_page_retry(self, page_indices: list[int]) -> None:
+        if self._is_current_doc_locked() or self._is_rotating() or not page_indices:
+            return
+
+        self._pending_rotate_snapshot = self._capture_snapshot()
+        self._progress_bar.setRange(0, max(1, len(page_indices) * 2))
+        self._progress_bar.setValue(0)
+        if len(page_indices) == 1:
+            self._lbl_progress.setText(tr("Retrying page {p} in safe CPU mode...", p=page_indices[0] + 1))
+        else:
+            self._lbl_progress.setText(tr("Retrying {n} failed page(s) in safe CPU mode...", n=len(page_indices)))
+        self._progress_frame.setVisible(True)
+
+        worker = PageRetryWorker(
+            pipeline=self._pipeline,
+            analysis=self._current_analysis,
+            page_indices=page_indices,
+            policy=self._policy,
+            parent=self,
+        )
+        self._retry_worker = worker
+        worker.progress.connect(self._on_retry_progress)
+        worker.finished_ok.connect(self._on_retry_finished)
+        worker.failed.connect(self._on_retry_failed)
+        self._update_workflow_buttons()
+        self._update_page_error_banner()
+        worker.start()
+
+    def _on_retry_progress(self, completed: int, total: int, page_index: int, stage: str) -> None:
+        self._progress_bar.setRange(0, max(1, total))
+        self._progress_bar.setValue(min(completed, total))
+        if stage == "ocr":
+            self._lbl_progress.setText(tr("Retrying OCR on page {p} (CPU mode)...", p=page_index + 1))
+        elif stage == "detect":
+            self._lbl_progress.setText(tr("Detecting sensitive data on page {p}...", p=page_index + 1))
+        else:
+            self._lbl_progress.setText(tr("Finished page {p}.", p=page_index + 1))
+
+    def _on_retry_finished(
+        self,
+        updated_pages: list,
+        updated_matches: list,
+        recovered: int,
+        still_failed: int,
+    ) -> None:
+        worker = self._retry_worker
+        self._retry_worker = None
+        if worker is not None:
+            worker.wait(2000)
+            worker.deleteLater()
+
+        if self._pending_rotate_snapshot is not None:
+            row_idx = self._current_row
+            stack = self._undo_stacks.setdefault(row_idx, [])
+            stack.append(self._pending_rotate_snapshot)
+            if len(stack) > self._max_undo_depth:
+                del stack[:-self._max_undo_depth]
+            self._redo_stacks[row_idx] = []
+            self._pending_rotate_snapshot = None
+
+        self._current_analysis.pages = updated_pages
+        self._current_analysis.matches = updated_matches
+        res = self._results_by_row.get(self._current_row)
+        if res is not None:
+            self._pipeline._populate_result_counts(res, self._current_analysis, self._policy)
+            if res.status not in ("approved", "redacted"):
+                res.status = "needs_review" if res.review_reasons else "ready_for_review"
+
+        # Evict pixmap cache entries for this row in case page dimensions changed
+        for k in [k for k in self._pixmap_cache if k[0] == self._current_row]:
+            self._pixmap_cache.pop(k, None)
+
+        self._progress_frame.setVisible(False)
+        self._on_learning_updated()
+        self._update_workflow_buttons()
+        self._render_page_and_table()
+
+        if still_failed > 0:
+            QMessageBox.information(
+                self,
+                tr("Retry Summary"),
+                tr(
+                    "Recovered {ok} page(s). {fail} page(s) still could not be read automatically — "
+                    "you can still review the page image and draw manual redaction boxes.",
+                    ok=recovered,
+                    fail=still_failed,
+                ),
+            )
+
+    def _on_retry_failed(self, error_msg: str) -> None:
+        worker = self._retry_worker
+        self._retry_worker = None
+        if worker is not None:
+            worker.wait(2000)
+            worker.deleteLater()
+        self._pending_rotate_snapshot = None
+        self._progress_frame.setVisible(False)
+        self._update_workflow_buttons()
+        self._update_page_error_banner()
+        QMessageBox.warning(
+            self,
+            tr("Page Retry Failed"),
+            tr("Could not retry failed page(s):\n{exc}", exc=error_msg),
         )
 
     def _approve_and_next_unapproved(self) -> None:

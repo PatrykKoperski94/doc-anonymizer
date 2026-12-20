@@ -913,6 +913,44 @@ PL_TRANSLATIONS: dict[str, str] = {
     "Running in CPU mode (DirectML GPU not detected on this machine).": (
         "Praca w trybie CPU (nie wykryto układu GPU DirectML na tym komputerze)."
     ),
+    # --- Per-Page Error Isolation & Safe Retry ---
+    "Go to Failed Page": "Przejdź do strony z błędem",
+    "↻ Retry This Page": "↻ Ponów tę stronę",
+    "Retry OCR on this page in safe CPU mode (150 DPI)": "Ponów OCR na tej stronie w bezpiecznym trybie CPU (150 DPI)",
+    "↻ Retry All Failed": "↻ Ponów wszystkie błędne",
+    "↻ Retry All Failed ({n})": "↻ Ponów błędne ({n})",
+    "Retry OCR on all failed pages in this document in safe CPU mode": (
+        "Ponów OCR dla wszystkich stron z błędem w tym dokumencie w bezpiecznym trybie CPU"
+    ),
+    "⚠ Page {p} could not be read automatically: {reason}": (
+        "⚠ Strona {p} nie mogła zostać odczytana automatycznie: {reason}"
+    ),
+    "⚠ {n} page(s) in this document had read errors (p. {pages}). Other pages are ready.": (
+        "⚠ Liczba stron z błędem odczytu w tym dokumencie: {n} (str. {pages}). Pozostałe strony są gotowe."
+    ),
+    "Retrying page {p} in safe CPU mode...": "Ponowne odczytywanie strony {p} w bezpiecznym trybie CPU...",
+    "Retrying {n} failed page(s) in safe CPU mode...": "Ponowne odczytywanie {n} stron(y) z błędem w bezpiecznym trybie CPU...",
+    "Retrying OCR on page {p} (CPU mode)...": "Ponawianie OCR na stronie {p} (tryb CPU)...",
+    "Retry Summary": "Podsumowanie ponowienia",
+    (
+        "Recovered {ok} page(s). {fail} page(s) still could not be read automatically — "
+        "you can still review the page image and draw manual redaction boxes."
+    ): (
+        "Odzyskano stron: {ok}. Nadal nie udało się automatycznie odczytać stron: {fail} — "
+        "możesz jednak obejrzeć podgląd strony i ręcznie narysować czarne ramki."
+    ),
+    "Page Retry Failed": "Ponowienie strony nie powiodło się",
+    "Could not retry failed page(s):\n{exc}": "Nie udało się ponowić stron(y) z błędem:\n{exc}",
+    "Retry failed page(s) in safe CPU mode": "Ponów strony z błędem w bezpiecznym trybie CPU",
+    "Retry reading this document in safe CPU mode": "Ponów odczyt tego dokumentu w bezpiecznym trybie CPU",
+    "Page {p}: {msg}": "Strona {p}: {msg}",
+    "No detailed error message recorded.": "Brak szczegółowego komunikatu błędu.",
+    "Document Read Error": "Błąd odczytu dokumentu",
+    "Could not fully read \"{name}\":\n\n{body}": "Nie udało się w pełni odczytać „{name}”:\n\n{body}",
+    "↻ Retry (Safe CPU Mode)": "↻ Ponów (bezpieczny tryb CPU)",
+    "↻ Retry Selected ({n}) (Safe CPU Mode)": "↻ Ponów zaznaczone ({n}) (bezpieczny tryb CPU)",
+    "↻ Retry Failed Pages / Document (Safe CPU Mode)": "↻ Ponów błędne strony / dokument (bezpieczny tryb CPU)",
+    "View Error Details...": "Pokaż szczegóły błędu...",
     (
         "<b>How to review a document:</b><br>"
         "• <b>Click</b> any highlight to select it and show its corner resize handles.<br>"

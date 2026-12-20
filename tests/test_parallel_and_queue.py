@@ -167,3 +167,46 @@ def test_worker_configuration_gpu_toggle_and_parallel_rotate_all(tmp_path) -> No
     assert all(p.rotation == 90 for p in analysis.pages)
     assert len(rot_events) >= 6
 
+
+def test_per_page_error_isolation_and_safe_retry_recovery(tmp_path, monkeypatch) -> None:
+    """A single failing OCR page must NOT kill the whole document and can be cleanly retried later."""
+    pdf_path = _make_multipage_scanned_pdf(tmp_path / "partial_fail_3p.pdf", page_count=3)
+    pipeline = AnonymizerPipeline(feedback_store_path=tmp_path / "rl.json")
+    policy = PolicyConfig(processing_workers=1, use_gpu_acceleration=False, ocr_dpi=150)
+
+    real_recognize = pipeline.ocr_engine.recognize_image
+    call_counter = {"n": 0}
+
+    # Inject a persistent error ONLY for the second page (including its auto-fallback attempt)
+    def flaky_recognize(image, page_width_pts, page_height_pts, force_cpu=False):
+        call_counter["n"] += 1
+        # Page 0 = call 1; Page 1 = call 2 (primary) & call 3 (auto-fallback); Page 2 = call 4
+        if call_counter["n"] in (2, 3):
+            raise RuntimeError("Simulated corrupt stream on page 2")
+        return real_recognize(image, page_width_pts, page_height_pts, force_cpu=force_cpu)
+
+    monkeypatch.setattr(pipeline.ocr_engine, "recognize_image", flaky_recognize)
+    res, analysis = pipeline.analyze_for_review(pdf_path, policy=policy)
+
+    # Document survived! Status is needs_review (NOT error), pages 0 & 2 succeeded, page 1 isolated.
+    assert analysis is not None
+    assert res.status == "needs_review"
+    assert len(analysis.pages) == 3
+    assert analysis.pages[0].error_message is None
+    assert analysis.pages[1].error_message is not None
+    assert "Simulated corrupt stream on page 2" in analysis.pages[1].error_message
+    assert analysis.pages[2].error_message is None
+    assert any("p. 2" in r for r in res.review_reasons)
+    # Healthy pages 0 & 2 still detected PII!
+    assert any(m.page_index == 0 for m in analysis.matches)
+    assert any(m.page_index == 2 for m in analysis.matches)
+
+    # Now restore healthy OCR and retry ONLY the failed page!
+    monkeypatch.setattr(pipeline.ocr_engine, "recognize_image", real_recognize)
+    recovered, still_failed = pipeline.retry_failed_pages(analysis, policy=policy, use_safe_cpu_mode=True)
+    assert recovered == 1
+    assert still_failed == 0
+    assert analysis.pages[1].error_message is None
+    assert any(m.page_index == 1 for m in analysis.matches)
+
+

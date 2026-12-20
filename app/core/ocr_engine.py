@@ -233,6 +233,7 @@ class OcrEngine:
         image: Image.Image | np.ndarray,
         page_width_pts: float,
         page_height_pts: float,
+        force_cpu: bool = False,
     ) -> tuple[str, list[WordSpan], float]:
         """Run OCR on a rasterized page and return (full_text, word_spans_in_pdf_pts, mean_conf)."""
         if isinstance(image, Image.Image):
@@ -242,25 +243,31 @@ class OcrEngine:
             img_arr = image
 
         img_h, img_w = img_arr.shape[:2]
+        if img_h < 4 or img_w < 4:
+            return "", [], 1.0
         scale_x = page_width_pts / float(img_w) if img_w > 0 else 1.0
         scale_y = page_height_pts / float(img_h) if img_h > 0 else 1.0
 
-        slot, gen = self._acquire_slot()
-        try:
+        if force_cpu:
+            cpu_eng = self._create_instance(use_dml=False)
+            result, _ = cpu_eng(img_arr)
+        else:
+            slot, gen = self._acquire_slot()
             try:
-                result, _ = slot.engine(img_arr)
-            except Exception:
-                if not slot.is_gpu:
-                    raise
-                # DirectML driver issue at runtime: retire GPU slot & transparently retry on CPU!
-                with self._pool_lock:
-                    self._dml_failed = True
-                    self._gpu_slot_created = False
-                cpu_eng = self._create_instance(use_dml=False)
-                slot = _OcrSlot(priority=1, slot_id=slot.slot_id, is_gpu=False, engine=cpu_eng)
-                result, _ = slot.engine(img_arr)
-        finally:
-            self._release_slot(slot, gen)
+                try:
+                    result, _ = slot.engine(img_arr)
+                except Exception:
+                    if not slot.is_gpu:
+                        raise
+                    # DirectML driver issue at runtime: retire GPU slot & transparently retry on CPU!
+                    with self._pool_lock:
+                        self._dml_failed = True
+                        self._gpu_slot_created = False
+                    cpu_eng = self._create_instance(use_dml=False)
+                    slot = _OcrSlot(priority=1, slot_id=slot.slot_id, is_gpu=False, engine=cpu_eng)
+                    result, _ = slot.engine(img_arr)
+            finally:
+                self._release_slot(slot, gen)
 
         if not result:
             return "", [], 1.0

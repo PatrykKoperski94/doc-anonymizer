@@ -73,6 +73,7 @@ class PageContent(BaseModel):
     is_scanned: bool
     ocr_confidence: float = 1.0
     rotation: int = 0  # Additional user clockwise rotation in degrees (0, 90, 180, 270)
+    error_message: Optional[str] = None  # Non-null if this specific page failed OCR/processing
     words: list[WordSpan] = Field(default_factory=list)
     sentences: list[SentenceSpan] = Field(default_factory=list)
 
