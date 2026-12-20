@@ -187,23 +187,47 @@ class AnonymizerPipeline:
         self,
         input_path: Path,
         policy: PolicyConfig,
+        on_progress: Optional[Callable[[str, int, int], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> DocumentAnalysis:
-        """Ingest, OCR (if scanned), and detect all PII + user rules + logo templates + learned RL matches."""
+        """Ingest, OCR (if scanned, parallelized), and detect all PII + rules + logos + learned RL matches."""
         doc = open_as_pdf_document(input_path)
+        total_pages = max(1, doc.page_count)
         logo_matches: list[DetectionMatch] = []
+        active_logos = [t for t in policy.logo_templates if t.enabled and t.image_b64]
         try:
+            if on_progress is not None and (not self.ocr_engine.is_loaded or not self.pii_detector.is_loaded):
+                on_progress("loading_models", 0, total_pages)
+
+            def _ocr_cb(done_p: int, tot_p: int, stage: str) -> None:
+                if on_progress is not None:
+                    on_progress(stage, done_p, tot_p)
+
             pages = extract_pages(
                 doc,
                 ocr_engine=self.ocr_engine,
                 ocr_dpi=policy.ocr_dpi,
+                on_page_progress=_ocr_cb,
+                cancel_check=cancel_check,
             )
-            if policy.logo_templates:
-                logo_matches = self.logo_matcher.find_matches_in_doc(doc, pages, policy.logo_templates)
+            if active_logos and not (cancel_check is not None and cancel_check()):
+                logo_matches = self.logo_matcher.find_matches_in_doc(
+                    doc,
+                    pages,
+                    active_logos,
+                    on_page_progress=_ocr_cb,
+                    cancel_check=cancel_check,
+                )
         finally:
             doc.close()
 
         all_matches: list[DetectionMatch] = []
-        for page in pages:
+        n_pages = max(1, len(pages))
+        for idx, page in enumerate(pages, start=1):
+            if cancel_check is not None and cancel_check():
+                break
+            if on_progress is not None:
+                on_progress("detect", idx, n_pages)
             all_matches.extend(self._detect_page_matches(page, policy=policy))
         all_matches.extend(logo_matches)
         all_matches.sort(key=lambda m: (m.page_index, m.start_char))
@@ -214,6 +238,8 @@ class AnonymizerPipeline:
         self,
         analysis: DocumentAnalysis,
         policy: PolicyConfig,
+        on_progress: Optional[Callable[[str, int, int], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> DocumentAnalysis:
         """Re-run PII + global/session rules + logo templates + RL on cached OCR pages WITHOUT re-running OCR!
 
@@ -221,14 +247,31 @@ class AnonymizerPipeline:
         """
         manual_boxes = [m for m in analysis.matches if m.manual]
         fresh_matches: list[DetectionMatch] = []
-        for page in analysis.pages:
+        n_pages = max(1, len(analysis.pages))
+        for idx, page in enumerate(analysis.pages, start=1):
+            if cancel_check is not None and cancel_check():
+                break
+            if on_progress is not None:
+                on_progress("detect", idx, n_pages)
             fresh_matches.extend(self._detect_page_matches(page, policy=policy))
 
         active_logos = [t for t in policy.logo_templates if t.enabled and t.image_b64]
-        if active_logos and analysis.input_path.exists():
+        if active_logos and analysis.input_path.exists() and not (cancel_check is not None and cancel_check()):
             doc = open_as_pdf_document(analysis.input_path)
             try:
-                fresh_matches.extend(self.logo_matcher.find_matches_in_doc(doc, analysis.pages, active_logos))
+                def _logo_cb(done_p: int, tot_p: int, stage: str) -> None:
+                    if on_progress is not None:
+                        on_progress(stage, done_p, tot_p)
+
+                fresh_matches.extend(
+                    self.logo_matcher.find_matches_in_doc(
+                        doc,
+                        analysis.pages,
+                        active_logos,
+                        on_page_progress=_logo_cb,
+                        cancel_check=cancel_check,
+                    )
+                )
             finally:
                 doc.close()
 
@@ -368,11 +411,18 @@ class AnonymizerPipeline:
         self,
         input_path: Path,
         policy: PolicyConfig,
+        on_progress: Optional[Callable[[str, int, int], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> tuple[FileProcessResult, Optional[DocumentAnalysis]]:
         """Run OCR + detection only and return a 'ready_for_review' result without writing output yet."""
         result = FileProcessResult(input_path=str(input_path), status="processing")
         try:
-            analysis = self.analyze_document(input_path, policy=policy)
+            analysis = self.analyze_document(
+                input_path,
+                policy=policy,
+                on_progress=on_progress,
+                cancel_check=cancel_check,
+            )
         except DocumentNeedsReviewError as exc:
             result.status = "needs_review"
             result.review_reasons.append(str(exc))

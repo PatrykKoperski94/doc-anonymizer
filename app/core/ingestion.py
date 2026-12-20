@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
+import numpy as np
 import pymupdf as fitz  # PyMuPDF
 from PIL import Image, ImageSequence
 
@@ -143,19 +145,119 @@ def extract_pages(
     ocr_engine: OcrEngine,
     ocr_dpi: int = 200,
     force_ocr: bool = False,
+    on_page_progress: Optional[Callable[[int, int, str], None]] = None,
+    max_workers: Optional[int] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> list[PageContent]:
-    """Extract normalized PageContent (text + exact word boxes + sentences) for every page."""
-    return [
-        extract_single_page(
-            doc,
-            page_idx=page_idx,
-            ocr_engine=ocr_engine,
-            ocr_dpi=ocr_dpi,
-            force_ocr=force_ocr,
-            extra_rotation=0,
+    """Extract normalized PageContent (text + exact word boxes + sentences) for every page.
+
+    Digital pages are extracted immediately on the PyMuPDF handle; scanned pages are rasterized
+    in bounded RAM-safe chunks and OCR'd in parallel across `ocr_engine`'s thread-safe ONNX pool.
+    """
+    total = doc.page_count
+    if total == 0:
+        return []
+
+    workers = max(1, int(max_workers if max_workers is not None else getattr(ocr_engine, "max_workers", 2)))
+    if total == 1 or workers == 1:
+        pages_out: list[PageContent] = []
+        for page_idx in range(total):
+            if cancel_check is not None and cancel_check():
+                break
+            p = extract_single_page(
+                doc,
+                page_idx=page_idx,
+                ocr_engine=ocr_engine,
+                ocr_dpi=ocr_dpi,
+                force_ocr=force_ocr,
+                extra_rotation=0,
+            )
+            pages_out.append(p)
+            if on_page_progress is not None:
+                on_page_progress(len(pages_out), total, "ocr" if p.is_scanned else "extract")
+        return pages_out
+
+    results: list[Optional[PageContent]] = [None] * total
+    completed_count = 0
+    chunk_size = max(4, workers * 3)
+    pending_ocr: list[tuple[int, float, float, np.ndarray]] = []
+
+    def _run_ocr_task(task: tuple[int, float, float, np.ndarray]) -> PageContent:
+        p_idx, w_pts, h_pts, img_arr = task
+        text, words, mean_conf = ocr_engine.recognize_image(
+            img_arr,
+            page_width_pts=w_pts,
+            page_height_pts=h_pts,
         )
-        for page_idx in range(doc.page_count)
-    ]
+        sentences = split_sentences(text, page_index=p_idx, words=words)
+        return PageContent(
+            page_index=p_idx,
+            width=w_pts,
+            height=h_pts,
+            text=text,
+            is_scanned=True,
+            ocr_confidence=mean_conf,
+            rotation=0,
+            words=words,
+            sentences=sentences,
+        )
+
+    def _flush_ocr_chunk() -> None:
+        nonlocal completed_count
+        if not pending_ocr:
+            return
+        chunk = list(pending_ocr)
+        pending_ocr.clear()
+        n_threads = min(workers, len(chunk))
+        with ThreadPoolExecutor(max_workers=n_threads) as pool:
+            futures = {pool.submit(_run_ocr_task, task): task[0] for task in chunk}
+            for fut in as_completed(futures):
+                page_obj = fut.result()
+                results[page_obj.page_index] = page_obj
+                completed_count += 1
+                if on_page_progress is not None:
+                    on_page_progress(completed_count, total, "ocr")
+
+    for page_idx in range(total):
+        if cancel_check is not None and cancel_check():
+            break
+        page = doc[page_idx]
+        rect = page.rect
+        width_pts, height_pts = float(rect.width), float(rect.height)
+
+        digital_words = [] if force_ocr else page.get_text("words", sort=True)
+        joined_preview = "".join(w[4] for w in digital_words)
+        has_garbled_glyphs = joined_preview.count("\ufffd") > max(3, len(joined_preview) * 0.05)
+
+        if not force_ocr and len(joined_preview.strip()) >= 15 and not has_garbled_glyphs:
+            text, words = _build_digital_page_text(digital_words)
+            sentences = split_sentences(text, page_index=page_idx, words=words)
+            results[page_idx] = PageContent(
+                page_index=page_idx,
+                width=width_pts,
+                height=height_pts,
+                text=text,
+                is_scanned=False,
+                ocr_confidence=1.0,
+                rotation=0,
+                words=words,
+                sentences=sentences,
+            )
+            completed_count += 1
+            if on_page_progress is not None:
+                on_page_progress(completed_count, total, "extract")
+        else:
+            # Render strictly on the PyMuPDF handle; copy RGB buffer so worker threads own it safely.
+            pix = page.get_pixmap(dpi=ocr_dpi, alpha=False)
+            rgb_arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
+            pending_ocr.append((page_idx, width_pts, height_pts, rgb_arr))
+            if len(pending_ocr) >= chunk_size:
+                _flush_ocr_chunk()
+
+    if not (cancel_check is not None and cancel_check()):
+        _flush_ocr_chunk()
+
+    return [p for p in results if p is not None]
 
 
 # Normalize PDF soft hyphens / Unicode dashes & NBSP 1-to-1 so regexes & offsets stay intact.

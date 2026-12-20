@@ -21,8 +21,9 @@ All included executables (`pythonw.exe` and Qt/ONNX libraries) are official digi
 
 ## Key Features
 
-- **Persistent Sessions:** Name, search, browse, reopen, edit, and re-export batches of documents anytime.
-- **True Destructive Visual Redaction:**
+- **Persistent Sessions & Multi-Session Background Queue:** Name, search, browse, reopen, edit, and re-export batches anytime. Queue multiple sessions to process automatically back-to-back while you set up new batches or review finished sessions — with a live spinner, per-page stage readout (model load, OCR, PII detection, logo matching), smooth sub-file progress bar, and elapsed timer.
+- **Parallelized Offline Processing & True Destructive Visual Redaction:**
+  - *Parallel OCR & Logo Matching:* Uses a RAM-safe multi-worker ONNX pool with tuned CPU threading to OCR multiple pages and multiple files in parallel (~2.4× faster on scanned batches) alongside parallel multi-scale OpenCV logo matching.
   - *Digital PDFs:* Strips underlying text inside redaction boxes using PyMuPDF and scrubs document & XMP XML metadata.
   - *Scanned PDFs & Images:* Offline ONNX OCR (RapidOCR Latin EN/PL), burns solid black rectangles directly into pixels with zero hidden text behind boxes, and exports anonymized `.docx` transcriptions for images.
 - **Default Personal Information (EN + PL):**

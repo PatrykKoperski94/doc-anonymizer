@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -153,15 +156,39 @@ class DropZoneFrame(QFrame):
             self.files_dropped.emit(paths)
 
 
-class SessionScanWorker(QThread):
-    """Background worker that scans unscanned files or re-evaluates cached documents."""
+_SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
-    file_started = Signal(int)
-    file_finished = Signal(int, object, object, float)
-    scan_finished = Signal(bool)
+
+def _format_elapsed(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    mins, rem = divmod(secs, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs}:{mins:02d}:{rem:02d}"
+    return f"{mins:02d}:{rem:02d}"
+
+
+@dataclass
+class QueuedScanJob:
+    """Represents a session queued for background OCR + anonymization analysis."""
+
+    session_id: str
+    session_name: str
+    reanalyze_cached_only: bool = False
+    open_review_after: bool = True
+
+
+class SessionScanWorker(QThread):
+    """Parallelized background worker emitting live per-page & per-stage progress for a session."""
+
+    file_started = Signal(str, int)
+    file_stage_progress = Signal(str, int, str, int, int, str, int)
+    file_finished = Signal(str, int, object, object, float)
+    scan_finished = Signal(str, bool, bool)
 
     def __init__(
         self,
+        session_id: str,
         pipeline: AnonymizerPipeline,
         docs: list[SessionDocument],
         effective_policy: PolicyConfig,
@@ -169,47 +196,127 @@ class SessionScanWorker(QThread):
         open_review_after: bool = True,
     ) -> None:
         super().__init__()
+        self.session_id = session_id
         self._pipeline = pipeline
         self._docs = docs
         self._policy = effective_policy
         self._reanalyze_cached_only = reanalyze_cached_only
         self._open_review_after = open_review_after
         self._cancelled = False
+        self._progress_lock = threading.Lock()
 
     def cancel(self) -> None:
         self._cancelled = True
 
-    def run(self) -> None:
-        for idx, sdoc in enumerate(self._docs):
-            if self._cancelled:
-                break
-            fpath = Path(sdoc.input_path)
+    def _compute_overall_permille(self, fractions: dict[int, float], total_work: int) -> int:
+        if total_work <= 0:
+            return 1000
+        total_frac = sum(fractions.values()) / float(total_work)
+        return max(0, min(1000, int(round(total_frac * 1000.0))))
 
+    def run(self) -> None:
+        work_indices: list[int] = []
+        for idx, sdoc in enumerate(self._docs):
             if sdoc.pages:
                 if self._reanalyze_cached_only:
-                    self.file_started.emit(idx)
-                    t0 = time.perf_counter()
-                    analysis = DocumentAnalysis(
-                        input_path=fpath,
-                        pages=sdoc.pages,
-                        matches=list(sdoc.matches),
-                    )
-                    self._pipeline.reanalyze_cached_analysis(analysis, self._policy)
-                    res = sdoc.result.model_copy(deep=True)
-                    self._pipeline._populate_result_counts(res, analysis, self._policy)
-                    res.status = "needs_review" if res.review_reasons else "ready_for_review"
-                    self.file_finished.emit(idx, res, analysis, round(time.perf_counter() - t0, 3))
-                continue
+                    work_indices.append(idx)
+            elif not self._reanalyze_cached_only:
+                work_indices.append(idx)
 
+        total_work = len(work_indices)
+        if total_work == 0:
+            self.scan_finished.emit(self.session_id, self._open_review_after, self._cancelled)
+            return
+
+        has_active_logos = any(t.enabled and t.image_b64 for t in self._policy.logo_templates)
+        file_fractions: dict[int, float] = {idx: 0.0 for idx in work_indices}
+
+        def _stage_to_frac(stage: str, cur: int, tot: int) -> float:
+            ratio = min(1.0, max(0.0, float(cur) / float(max(1, tot))))
+            if stage == "loading_models":
+                return 0.02
             if self._reanalyze_cached_only:
-                continue
+                if stage == "detect":
+                    return (0.05 + 0.60 * ratio) if has_active_logos else (0.05 + 0.90 * ratio)
+                if stage == "logos":
+                    return 0.65 + 0.32 * ratio
+                return 0.5
+            if stage in ("extract", "ocr"):
+                return (0.05 + 0.65 * ratio) if has_active_logos else (0.05 + 0.75 * ratio)
+            if stage == "detect":
+                return (0.70 + 0.18 * ratio) if has_active_logos else (0.80 + 0.17 * ratio)
+            if stage == "logos":
+                return 0.88 + 0.10 * ratio
+            return 0.05
 
-            self.file_started.emit(idx)
+        def _process_one(idx: int) -> None:
+            if self._cancelled:
+                return
+            sdoc = self._docs[idx]
+            fpath = Path(sdoc.input_path)
+            fname = fpath.name
+            self.file_started.emit(self.session_id, idx)
+
+            def _on_prog(stage: str, cur: int, tot: int) -> None:
+                if self._cancelled:
+                    return
+                with self._progress_lock:
+                    file_fractions[idx] = max(file_fractions.get(idx, 0.0), _stage_to_frac(stage, cur, tot))
+                    permille = self._compute_overall_permille(file_fractions, total_work)
+                self.file_stage_progress.emit(self.session_id, idx, stage, cur, tot, fname, permille)
+
             t0 = time.perf_counter()
-            res, analysis = self._pipeline.analyze_for_review(fpath, policy=self._policy)
-            self.file_finished.emit(idx, res, analysis, round(time.perf_counter() - t0, 3))
+            if self._reanalyze_cached_only:
+                analysis = DocumentAnalysis(
+                    input_path=fpath,
+                    pages=sdoc.pages,
+                    matches=list(sdoc.matches),
+                )
+                self._pipeline.reanalyze_cached_analysis(
+                    analysis,
+                    self._policy,
+                    on_progress=_on_prog,
+                    cancel_check=lambda: self._cancelled,
+                )
+                if self._cancelled:
+                    return
+                res = sdoc.result.model_copy(deep=True)
+                self._pipeline._populate_result_counts(res, analysis, self._policy)
+                res.status = "needs_review" if res.review_reasons else "ready_for_review"
+                dur = round(time.perf_counter() - t0, 3)
+            else:
+                res, analysis = self._pipeline.analyze_for_review(
+                    fpath,
+                    policy=self._policy,
+                    on_progress=_on_prog,
+                    cancel_check=lambda: self._cancelled,
+                )
+                if self._cancelled:
+                    return
+                dur = round(time.perf_counter() - t0, 3)
 
-        self.scan_finished.emit(self._open_review_after)
+            with self._progress_lock:
+                file_fractions[idx] = 1.0
+                permille = self._compute_overall_permille(file_fractions, total_work)
+            self.file_stage_progress.emit(self.session_id, idx, "done", 1, 1, fname, permille)
+            self.file_finished.emit(self.session_id, idx, res, analysis, dur)
+
+        ocr_workers = max(1, int(getattr(self._pipeline.ocr_engine, "max_workers", 2)))
+        file_workers = min(3, ocr_workers, total_work)
+
+        if file_workers <= 1:
+            for idx in work_indices:
+                if self._cancelled:
+                    break
+                _process_one(idx)
+        else:
+            with ThreadPoolExecutor(max_workers=file_workers) as pool:
+                futures = [pool.submit(_process_one, idx) for idx in work_indices]
+                for fut in as_completed(futures):
+                    # Surface any unexpected exception cleanly without crashing silently
+                    fut.result()
+
+        self.scan_finished.emit(self.session_id, self._open_review_after, self._cancelled)
 
 
 class MainWindow(QMainWindow):
@@ -235,6 +342,23 @@ class MainWindow(QMainWindow):
         self._active_session: Optional[SessionData] = None
         self._worker: Optional[SessionScanWorker] = None
 
+        # Multi-session background queue + live heartbeat state
+        self._scan_queue: list[QueuedScanJob] = []
+        self._running_job: Optional[QueuedScanJob] = None
+        self._running_session_data: Optional[SessionData] = None
+        self._scan_started_at: float = 0.0
+        self._scan_permille: int = 0
+        self._scan_warming_up: bool = False
+        self._scan_done_files: int = 0
+        self._scan_total_files: int = 0
+        self._scan_live_detail: str = ""
+        self._row_stage_text: dict[int, str] = {}
+        self._spinner_idx: int = 0
+
+        self._heartbeat_timer = QTimer(self)
+        self._heartbeat_timer.setInterval(150)
+        self._heartbeat_timer.timeout.connect(self._on_scan_heartbeat)
+
         assets = get_assets_dir()
         self._ico_review = QIcon(str(assets / "action_review.png"))
         self._ico_trash = QIcon(str(assets / "action_trash.png"))
@@ -248,6 +372,8 @@ class MainWindow(QMainWindow):
         apply_win11_frameless_polish(self)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._heartbeat_timer.stop()
+        self._scan_queue.clear()
         if self._worker is not None and self._worker.isRunning():
             self._worker.cancel()
             self._worker.wait(3000)
@@ -346,6 +472,58 @@ class MainWindow(QMainWindow):
 
         root.addWidget(self._main_stack, 1)
         outer.addWidget(body, 1)
+
+        # Persistent Background Processing & Multi-Session Queue Bar (visible across all views while active)
+        self._queue_banner = QFrame()
+        self._queue_banner.setObjectName("queueBanner")
+        self._queue_banner.setStyleSheet(
+            "QFrame#queueBanner { background-color: #111b2e; border-top: 1px solid #263959; }"
+        )
+        self._queue_banner.setVisible(False)
+        qb_lay = QHBoxLayout(self._queue_banner)
+        qb_lay.setContentsMargins(16, 8, 16, 8)
+        qb_lay.setSpacing(12)
+
+        self._lbl_bg_spinner = QLabel("⠋")
+        self._lbl_bg_spinner.setStyleSheet("color: #60a5fa; font-size: 15px; font-weight: 700;")
+        self._lbl_bg_spinner.setFixedWidth(18)
+
+        self._lbl_bg_status = QLabel("")
+        self._lbl_bg_status.setStyleSheet("color: #e2e8f0; font-size: 12px; font-weight: 600;")
+
+        self._bg_progress = QProgressBar()
+        self._bg_progress.setRange(0, 1000)
+        self._bg_progress.setValue(0)
+        self._bg_progress.setTextVisible(False)
+        self._bg_progress.setFixedWidth(180)
+        self._bg_progress.setFixedHeight(10)
+
+        self._lbl_bg_elapsed = QLabel("00:00")
+        self._lbl_bg_elapsed.setStyleSheet("color: #94a3b8; font-size: 12px; font-family: Consolas, monospace;")
+
+        self._btn_bg_queue = QPushButton("")
+        self._btn_bg_queue.setVisible(False)
+        self._btn_bg_queue.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_bg_queue.clicked.connect(self._show_queue_menu)
+
+        self._btn_bg_jump = QPushButton(tr("Open"))
+        self._btn_bg_jump.setToolTip(tr("Switch to the currently scanning session"))
+        self._btn_bg_jump.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_bg_jump.clicked.connect(self._jump_to_running_session)
+
+        self._btn_bg_cancel = QPushButton(tr("Cancel"))
+        self._btn_bg_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_bg_cancel.clicked.connect(self._cancel_scan)
+
+        qb_lay.addWidget(self._lbl_bg_spinner)
+        qb_lay.addWidget(self._lbl_bg_status, 1)
+        qb_lay.addWidget(self._bg_progress)
+        qb_lay.addWidget(self._lbl_bg_elapsed)
+        qb_lay.addWidget(self._btn_bg_queue)
+        qb_lay.addWidget(self._btn_bg_jump)
+        qb_lay.addWidget(self._btn_bg_cancel)
+        outer.addWidget(self._queue_banner)
+
         self.setCentralWidget(central)
         self.statusBar().showMessage(tr("Ready"))
 
@@ -364,6 +542,7 @@ class MainWindow(QMainWindow):
             self._show_session_browser()
         else:
             self._show_welcome_page()
+        self._update_queue_banner()
 
     def _build_session_workspace(self) -> QWidget:
         workspace = QWidget()
@@ -440,7 +619,12 @@ class MainWindow(QMainWindow):
         bot = QHBoxLayout()
         bot.setSpacing(10)
 
+        self._lbl_scan_status = QLabel("")
+        self._lbl_scan_status.setStyleSheet("color: #93c5fd; font-size: 12px; font-weight: 600;")
+        self._lbl_scan_status.setVisible(False)
+
         self._progress = QProgressBar()
+        self._progress.setRange(0, 1000)
         self._progress.setValue(0)
         self._progress.setVisible(False)
 
@@ -456,6 +640,7 @@ class MainWindow(QMainWindow):
         self._btn_export_zip.setObjectName("successBtn")
         self._btn_export_zip.clicked.connect(self._export_session_zip)
 
+        bot.addWidget(self._lbl_scan_status)
         bot.addWidget(self._progress, 1)
         bot.addStretch(1)
         bot.addWidget(self._btn_cancel)
@@ -568,6 +753,7 @@ class MainWindow(QMainWindow):
         self._main_stack.setCurrentIndex(0)
         self._title_bar.set_center_title(tr("Home"))
         self._set_nav_active("home")
+        self._update_queue_banner()
 
     def _show_session_browser(self) -> None:
         self._active_session = None
@@ -575,9 +761,18 @@ class MainWindow(QMainWindow):
         self._main_stack.setCurrentIndex(1)
         self._title_bar.set_center_title(tr("All Sessions"))
         self._set_nav_active("browser")
+        self._update_queue_banner()
 
     def _open_session_by_id(self, session_id: str) -> None:
-        loaded = self._session_store.load_session(session_id)
+        # If this session is actively scanning in the background, bind directly to its live state.
+        if (
+            self._running_job is not None
+            and self._running_job.session_id == session_id
+            and self._running_session_data is not None
+        ):
+            loaded = self._running_session_data
+        else:
+            loaded = self._session_store.load_session(session_id)
         if loaded is None:
             return
         self._active_session = loaded
@@ -587,6 +782,7 @@ class MainWindow(QMainWindow):
         self._title_bar.set_center_title(loaded.name)
         self._set_nav_active("session")
         self._highlight_sidebar_session(session_id)
+        self._update_queue_banner()
 
     # ------------------------------------------------------------------
     # Sessions Index, Search, Naming, Rename, Duplicate, Delete
@@ -597,6 +793,19 @@ class MainWindow(QMainWindow):
         self._populate_sidebar_sessions()
         self._welcome_page.refresh_recent(self._sessions)
         self._browser_page.set_sessions(self._sessions)
+
+    def _queue_position(self, session_id: str) -> int:
+        """Return 1-based queue position for session_id, or 0 if not queued."""
+        for i, job in enumerate(self._scan_queue, start=1):
+            if job.session_id == session_id:
+                return i
+        return 0
+
+    def _is_session_running(self, session_id: str) -> bool:
+        return self._running_job is not None and self._running_job.session_id == session_id
+
+    def _any_scan_running(self) -> bool:
+        return self._running_job is not None
 
     def _populate_sidebar_sessions(self) -> None:
         query = self._txt_side_search.text().strip().casefold()
@@ -611,10 +820,21 @@ class MainWindow(QMainWindow):
         self._sess_list.blockSignals(True)
         self._sess_list.clear()
         active_id = self._active_session.id if self._active_session else None
+        spinner = _SPINNER_FRAMES[self._spinner_idx % len(_SPINNER_FRAMES)]
         for idx, s in enumerate(self._filtered_sessions):
             tag = tr("{n} file(s)", n=len(s.documents))
-            item = QListWidgetItem(f"{s.name}\n  {tag}")
+            if self._is_session_running(s.id):
+                pct = int(round(self._scan_permille / 10.0))
+                status_suffix = f"  •  {spinner} {tr('Scanning {pct}%', pct=pct)}"
+            else:
+                qpos = self._queue_position(s.id)
+                status_suffix = f"  •  ⏳ {tr('Queued #{pos}', pos=qpos)}" if qpos > 0 else ""
+            item = QListWidgetItem(f"{s.name}\n  {tag}{status_suffix}")
             item.setData(Qt.ItemDataRole.UserRole, s.id)
+            if self._is_session_running(s.id):
+                item.setForeground(QColor("#93c5fd"))
+            elif self._queue_position(s.id) > 0:
+                item.setForeground(QColor("#fbbf24"))
             self._sess_list.addItem(item)
             if active_id and s.id == active_id:
                 self._sess_list.setCurrentRow(idx)
@@ -635,9 +855,7 @@ class MainWindow(QMainWindow):
             self._open_session_by_id(sid)
 
     def _create_new_session_prompt(self) -> None:
-        if self._worker and self._worker.isRunning():
-            QMessageBox.information(self, tr("Scan in Progress"), tr("Please wait for the current scan to finish."))
-            return
+        # Never block creating new sessions while another session scans in the background!
         default_name = tr("Session {dt}", dt=datetime.now().strftime("%Y-%m-%d %H:%M"))
         name, ok = QInputDialog.getText(
             self,
@@ -678,6 +896,13 @@ class MainWindow(QMainWindow):
         sess = self._session_store.load_session(session_id)
         if sess is None:
             return
+        if self._is_session_running(session_id):
+            QMessageBox.information(
+                self,
+                tr("Session Currently Scanning"),
+                tr("\"{name}\" is currently being scanned. Cancel the scan first before deleting it.", name=sess.name),
+            )
+            return
         ans = QMessageBox.question(
             self,
             tr("Delete Session"),
@@ -687,10 +912,12 @@ class MainWindow(QMainWindow):
             ),
         )
         if ans == QMessageBox.StandardButton.Yes:
+            self._scan_queue = [j for j in self._scan_queue if j.session_id != session_id]
             self._session_store.delete_session(session_id)
             if self._active_session and self._active_session.id == session_id:
                 self._active_session = None
             self._reload_sessions_index()
+            self._update_queue_banner()
             if self._main_stack.currentIndex() == 2 and self._active_session is None:
                 self._show_welcome_page()
 
@@ -1054,10 +1281,16 @@ class MainWindow(QMainWindow):
         self._table.setRowCount(0)
         if self._active_session is None:
             return
+        is_running_this = self._is_session_running(self._active_session.id)
+        spinner = _SPINNER_FRAMES[self._spinner_idx % len(_SPINNER_FRAMES)]
         for row, sdoc in enumerate(self._active_session.documents):
             self._table.insertRow(row)
             self._table.setItem(row, 0, QTableWidgetItem(Path(sdoc.input_path).name))
             self._update_row_display(row, sdoc.result)
+            if is_running_this and row in self._row_stage_text:
+                st_item = QTableWidgetItem(f"{spinner} {self._row_stage_text[row]}")
+                st_item.setForeground(QColor("#93c5fd"))
+                self._table.setItem(row, 1, st_item)
 
     def _update_row_display(self, row: int, res: FileProcessResult) -> None:
         label_map = {
@@ -1139,7 +1372,7 @@ class MainWindow(QMainWindow):
             self._add_paths([Path(folder)])
 
     def _add_paths(self, paths: list[Path]) -> None:
-        if self._active_session is None:
+        if self._active_session is None or self._is_session_running(self._active_session.id):
             return
         new_files = collect_input_files(paths, recursive=True)
         existing = {Path(d.input_path).resolve() for d in self._active_session.documents}
@@ -1158,7 +1391,7 @@ class MainWindow(QMainWindow):
             self._save_active_session()
 
     def _remove_file_at(self, row: int) -> None:
-        if self._active_session is None or (self._worker and self._worker.isRunning()):
+        if self._active_session is None or self._is_session_running(self._active_session.id):
             return
         if 0 <= row < len(self._active_session.documents):
             self._active_session.documents.pop(row)
@@ -1172,11 +1405,23 @@ class MainWindow(QMainWindow):
                 tr("Drop or click above to add at least one document first."),
             )
             return
+        sid = self._active_session.id
+        # Clicking the button while this session is queued removes it cleanly from the queue.
+        if self._queue_position(sid) > 0:
+            self._remove_from_queue(sid)
+            return
+        if self._is_session_running(sid):
+            return
+
         unscanned = [d for d in self._active_session.documents if not d.pages]
         if not unscanned:
             self._open_review_studio(start_row=0)
             return
-        self._run_worker(reanalyze_cached_only=False, open_review_after=True)
+        self._enqueue_or_start_job(
+            session=self._active_session,
+            reanalyze_cached_only=False,
+            open_review_after=True,
+        )
 
     def _reapply_rules_fast(self) -> None:
         if self._active_session is None or not any(d.pages for d in self._active_session.documents):
@@ -1188,49 +1433,243 @@ class MainWindow(QMainWindow):
             return
         # Switch to Documents tab so the user immediately sees the progress bar and scanning status.
         self._session_tabs.setCurrentIndex(0)
-        self._run_worker(reanalyze_cached_only=True, open_review_after=False)
+        self._enqueue_or_start_job(
+            session=self._active_session,
+            reanalyze_cached_only=True,
+            open_review_after=False,
+        )
 
-    def _run_worker(self, reanalyze_cached_only: bool, open_review_after: bool) -> None:
-        assert self._active_session is not None
-        effective_policy = self._get_effective_policy()
-        total = len(self._active_session.documents)
-        self._progress.setVisible(True)
-        self._progress.setMaximum(max(1, total))
-        self._progress.setValue(0)
-        self._btn_scan_review.setEnabled(False)
-        self._btn_export_zip.setEnabled(False)
-        self._btn_cancel.setVisible(True)
-        self._btn_cancel.setEnabled(True)
-        self.statusBar().showMessage(tr("Scanning documents..."))
+    def _enqueue_or_start_job(
+        self,
+        session: SessionData,
+        reanalyze_cached_only: bool,
+        open_review_after: bool,
+    ) -> None:
+        """Start scanning immediately if idle, or append to the multi-session processing queue."""
+        if self._is_session_running(session.id):
+            return
+        # Save latest edits (added files / local rules / logos) before queueing or starting.
+        self._session_store.save_session(session)
 
-        self._worker = SessionScanWorker(
-            pipeline=self._pipeline,
-            docs=list(self._active_session.documents),
-            effective_policy=effective_policy,
+        existing_pos = self._queue_position(session.id)
+        if existing_pos > 0:
+            self.statusBar().showMessage(
+                tr("Added \"{name}\" to processing queue (#{pos}).", name=session.name, pos=existing_pos)
+            )
+            return
+
+        job = QueuedScanJob(
+            session_id=session.id,
+            session_name=session.name,
             reanalyze_cached_only=reanalyze_cached_only,
             open_review_after=open_review_after,
         )
+        if self._any_scan_running():
+            self._scan_queue.append(job)
+            pos = len(self._scan_queue)
+            self.statusBar().showMessage(
+                tr("Added \"{name}\" to processing queue (#{pos}).", name=session.name, pos=pos)
+            )
+            self._populate_sidebar_sessions()
+            self._update_action_buttons()
+            self._update_queue_banner()
+            return
+
+        self._launch_job(job, preloaded_session=session)
+
+    def _launch_job(self, job: QueuedScanJob, preloaded_session: Optional[SessionData] = None) -> None:
+        """Start background SessionScanWorker for a single session job."""
+        # Always pull freshest session data from memory/disk so edits made while queued are honored.
+        if (
+            self._active_session is not None
+            and self._active_session.id == job.session_id
+        ):
+            session_data = self._active_session
+        elif preloaded_session is not None and preloaded_session.id == job.session_id:
+            session_data = preloaded_session
+        else:
+            loaded = self._session_store.load_session(job.session_id)
+            if loaded is None:
+                self._start_next_queued_job()
+                return
+            session_data = loaded
+
+        job.session_name = session_data.name
+        effective_policy = build_effective_policy(self._global_policy, session_data)
+        work_count = sum(
+            1
+            for d in session_data.documents
+            if (bool(d.pages) if job.reanalyze_cached_only else (not d.pages))
+        )
+        if work_count == 0:
+            self._start_next_queued_job()
+            return
+
+        self._running_job = job
+        self._running_session_data = session_data
+        self._scan_started_at = time.perf_counter()
+        self._scan_permille = 0
+        self._scan_warming_up = not (self._pipeline.ocr_engine.is_loaded and self._pipeline.pii_detector.is_loaded)
+        self._scan_done_files = 0
+        self._scan_total_files = work_count
+        self._scan_live_detail = (
+            tr("Loading offline AI && OCR models...") if self._scan_warming_up else tr("Starting...")
+        )
+        self._row_stage_text.clear()
+        self._spinner_idx = 0
+
+        self._worker = SessionScanWorker(
+            session_id=job.session_id,
+            pipeline=self._pipeline,
+            docs=list(session_data.documents),
+            effective_policy=effective_policy,
+            reanalyze_cached_only=job.reanalyze_cached_only,
+            open_review_after=job.open_review_after,
+        )
         self._worker.file_started.connect(self._on_file_started)
+        self._worker.file_stage_progress.connect(self._on_file_stage_progress)
         self._worker.file_finished.connect(self._on_file_finished)
         self._worker.scan_finished.connect(self._on_scan_finished)
+
+        self._heartbeat_timer.start()
+        self._populate_sidebar_sessions()
+        self._update_action_buttons()
+        self._update_queue_banner()
+        self.statusBar().showMessage(
+            tr("Scanning \"{name}\"  •  {detail}", name=job.session_name, detail=self._scan_live_detail)
+        )
         self._worker.start()
+
+    def _start_next_queued_job(self) -> None:
+        while self._scan_queue:
+            next_job = self._scan_queue.pop(0)
+            sess = self._session_store.load_session(next_job.session_id)
+            if sess is not None and sess.documents:
+                self._launch_job(next_job, preloaded_session=sess)
+                return
+        self._populate_sidebar_sessions()
+        self._update_action_buttons()
+        self._update_queue_banner()
+
+    def _remove_from_queue(self, session_id: str) -> None:
+        removed_name = ""
+        kept: list[QueuedScanJob] = []
+        for job in self._scan_queue:
+            if job.session_id == session_id:
+                removed_name = job.session_name
+            else:
+                kept.append(job)
+        self._scan_queue = kept
+        if removed_name:
+            self.statusBar().showMessage(tr("Removed \"{name}\" from processing queue.", name=removed_name))
+        self._populate_sidebar_sessions()
+        self._update_action_buttons()
+        self._update_queue_banner()
+
+    def _clear_queue(self) -> None:
+        self._scan_queue.clear()
+        self._populate_sidebar_sessions()
+        self._update_action_buttons()
+        self._update_queue_banner()
+
+    def _show_queue_menu(self) -> None:
+        if not self._scan_queue:
+            return
+        menu = QMenu(self)
+        for pos, job in enumerate(self._scan_queue, start=1):
+            act = menu.addAction(f"#{pos}  •  " + tr("Remove \"{name}\" from Queue", name=job.session_name))
+            act.triggered.connect(lambda _=False, sid=job.session_id: self._remove_from_queue(sid))
+        menu.addSeparator()
+        act_clear = menu.addAction(tr("Clear Queue"))
+        act_clear.triggered.connect(self._clear_queue)
+        menu.exec(self._btn_bg_queue.mapToGlobal(QPoint(0, 0)))
+
+    def _jump_to_running_session(self) -> None:
+        if self._running_job is not None:
+            self._open_session_by_id(self._running_job.session_id)
 
     def _cancel_scan(self) -> None:
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
 
-    def _on_file_started(self, row: int) -> None:
-        self._table.setItem(row, 1, QTableWidgetItem(tr("Scanning...")))
+    @staticmethod
+    def _friendly_row_stage(stage: str, cur: int, tot: int) -> str:
+        if stage == "loading_models":
+            return tr("Loading models...")
+        if stage == "ocr":
+            return tr("OCR {cur}/{tot}", cur=cur, tot=tot)
+        if stage == "extract":
+            return tr("Reading {cur}/{tot}", cur=cur, tot=tot)
+        if stage == "detect":
+            return tr("Detecting {cur}/{tot}", cur=cur, tot=tot)
+        if stage == "logos":
+            return tr("Logos {cur}/{tot}", cur=cur, tot=tot)
+        return tr("Scanning...")
+
+    @staticmethod
+    def _friendly_banner_stage(stage: str, cur: int, tot: int, fname: str) -> str:
+        if stage == "loading_models":
+            return tr("Loading offline AI && OCR models...")
+        if stage == "ocr":
+            return f"{fname} — " + tr("OCR page {cur}/{tot}...", cur=cur, tot=tot)
+        if stage == "extract":
+            return f"{fname} — " + tr("Reading page {cur}/{tot}...", cur=cur, tot=tot)
+        if stage == "detect":
+            return f"{fname} — " + tr("Detecting info {cur}/{tot}...", cur=cur, tot=tot)
+        if stage == "logos":
+            return f"{fname} — " + tr("Matching logos {cur}/{tot}...", cur=cur, tot=tot)
+        return fname
+
+    def _on_file_started(self, session_id: str, row: int) -> None:
+        if self._running_job is None or self._running_job.session_id != session_id:
+            return
+        self._row_stage_text[row] = tr("Loading models...") if self._scan_warming_up else tr("Starting...")
+        if self._active_session is not None and self._active_session.id == session_id:
+            if 0 <= row < self._table.rowCount():
+                spinner = _SPINNER_FRAMES[self._spinner_idx % len(_SPINNER_FRAMES)]
+                item = QTableWidgetItem(f"{spinner} {self._row_stage_text[row]}")
+                item.setForeground(QColor("#93c5fd"))
+                self._table.setItem(row, 1, item)
+
+    def _on_file_stage_progress(
+        self,
+        session_id: str,
+        row: int,
+        stage: str,
+        cur: int,
+        tot: int,
+        fname: str,
+        permille: int,
+    ) -> None:
+        if self._running_job is None or self._running_job.session_id != session_id:
+            return
+        self._scan_warming_up = stage == "loading_models"
+        self._scan_permille = max(self._scan_permille, int(permille))
+        if stage != "done":
+            row_txt = self._friendly_row_stage(stage, cur, tot)
+            self._row_stage_text[row] = row_txt
+            self._scan_live_detail = self._friendly_banner_stage(stage, cur, tot, fname)
+            if self._active_session is not None and self._active_session.id == session_id:
+                if 0 <= row < self._table.rowCount():
+                    spinner = _SPINNER_FRAMES[self._spinner_idx % len(_SPINNER_FRAMES)]
+                    item = QTableWidgetItem(f"{spinner} {row_txt}")
+                    item.setForeground(QColor("#93c5fd"))
+                    self._table.setItem(row, 1, item)
+        self._sync_live_progress_widgets()
 
     def _on_file_finished(
         self,
+        session_id: str,
         row: int,
         res: FileProcessResult,
         analysis: Optional[DocumentAnalysis],
         duration_sec: float = 0.0,
     ) -> None:
-        if self._active_session and 0 <= row < len(self._active_session.documents):
-            sdoc = self._active_session.documents[row]
+        self._row_stage_text.pop(row, None)
+        self._scan_done_files += 1
+        target_session = self._running_session_data
+        if target_session is not None and target_session.id == session_id and 0 <= row < len(target_session.documents):
+            sdoc = target_session.documents[row]
             sdoc.result = res
             if analysis is not None:
                 sdoc.pages = analysis.pages
@@ -1247,7 +1686,7 @@ class MainWindow(QMainWindow):
                 self._analytics.record_event(
                     AnalyticsEvent(
                         event_type="document_scanned",
-                        session_id=self._active_session.id,
+                        session_id=target_session.id,
                         doc_hash=hash_doc_id(sdoc.input_path),
                         file_ext=ext,
                         page_count=res.page_count,
@@ -1263,21 +1702,176 @@ class MainWindow(QMainWindow):
                         time_saved_sec=max(0.0, est_manual - duration_sec),
                     )
                 )
-            self._update_row_display(row, res)
-        self._progress.setValue(self._progress.value() + 1)
+            # Persist incrementally after each finished document so progress is never lost!
+            self._session_store.save_session(target_session)
 
-    def _on_scan_finished(self, open_review_after: bool) -> None:
-        self._btn_scan_review.setEnabled(True)
-        self._btn_cancel.setVisible(False)
-        self._progress.setVisible(False)
-        self._save_active_session()
-        self.statusBar().showMessage(tr("Scan complete — ready for review."))
+            # Mirror directly into active table if the user is currently viewing this session.
+            if self._active_session is not None and self._active_session.id == session_id:
+                if self._active_session is not target_session and 0 <= row < len(self._active_session.documents):
+                    self._active_session.documents[row] = sdoc
+                if 0 <= row < self._table.rowCount():
+                    self._update_row_display(row, res)
+        self._sync_live_progress_widgets()
 
-        if self._active_session and open_review_after:
+    def _on_scan_finished(self, session_id: str, open_review_after: bool, cancelled: bool) -> None:
+        self._heartbeat_timer.stop()
+        finished_job = self._running_job
+        finished_session = self._running_session_data
+        finished_name = finished_job.session_name if finished_job is not None else ""
+
+        if finished_session is not None:
+            self._session_store.save_session(finished_session)
+
+        self._running_job = None
+        self._running_session_data = None
+        self._worker = None
+        self._row_stage_text.clear()
+        self._scan_warming_up = False
+        self._scan_permille = 0
+
+        self._reload_sessions_index()
+        viewing_finished = (
+            self._active_session is not None
+            and self._active_session.id == session_id
+            and self._main_stack.currentIndex() == 2
+        )
+        if viewing_finished and finished_session is not None:
+            self._active_session = finished_session
+            self._sync_workspace_from_session(finished_session)
+
+        has_more_queued = bool(self._scan_queue)
+        if cancelled:
+            self.statusBar().showMessage(tr("Scan cancelled for \"{name}\".", name=finished_name))
+        elif has_more_queued:
+            self.statusBar().showMessage(
+                tr("Finished \"{name}\" — starting next queued session...", name=finished_name)
+            )
+        else:
+            self.statusBar().showMessage(tr("Finished \"{name}\" — ready for review.", name=finished_name))
+
+        # Immediately launch the next queued session so unattended batch chains keep rolling!
+        if has_more_queued:
+            self._start_next_queued_job()
+        else:
+            self._update_action_buttons()
+            self._update_queue_banner()
+
+        # Only auto-open Review Studio if the user stayed on the finished session, didn't cancel,
+        # and doesn't have another queued session actively running right behind it.
+        if (
+            viewing_finished
+            and open_review_after
+            and not cancelled
+            and not has_more_queued
+            and self._active_session is not None
+        ):
             reviewable = [i for i, d in enumerate(self._active_session.documents) if d.pages]
             if reviewable:
                 self._table.selectRow(reviewable[0])
                 self._open_review_studio(start_row=reviewable[0])
+
+    def _on_scan_heartbeat(self) -> None:
+        """Runs every 150ms while scanning so spinner, elapsed timer, and progress always show live motion."""
+        if not self._any_scan_running():
+            self._heartbeat_timer.stop()
+            self._update_queue_banner()
+            return
+        self._spinner_idx = (self._spinner_idx + 1) % len(_SPINNER_FRAMES)
+        self._sync_live_progress_widgets()
+
+        # Update sidebar badge every ~600ms (every 4th heartbeat tick) without flicker
+        if self._spinner_idx % 4 == 0:
+            self._update_sidebar_live_badges()
+
+    def _update_sidebar_live_badges(self) -> None:
+        """In-place text update of running/queued items in sidebar so selection never flickers."""
+        spinner = _SPINNER_FRAMES[self._spinner_idx % len(_SPINNER_FRAMES)]
+        pct = int(round(self._scan_permille / 10.0))
+        by_id = {s.id: s for s in self._filtered_sessions}
+        for i in range(self._sess_list.count()):
+            item = self._sess_list.item(i)
+            if item is None:
+                continue
+            sid = item.data(Qt.ItemDataRole.UserRole)
+            s = by_id.get(sid)
+            if s is None:
+                continue
+            tag = tr("{n} file(s)", n=len(s.documents))
+            if self._is_session_running(sid):
+                item.setText(f"{s.name}\n  {tag}  •  {spinner} {tr('Scanning {pct}%', pct=pct)}")
+                item.setForeground(QColor("#93c5fd"))
+            else:
+                qpos = self._queue_position(sid)
+                if qpos > 0:
+                    item.setText(f"{s.name}\n  {tag}  •  ⏳ {tr('Queued #{pos}', pos=qpos)}")
+                    item.setForeground(QColor("#fbbf24"))
+
+    def _sync_live_progress_widgets(self) -> None:
+        """Update both the persistent bottom queue banner and the active session's inline progress widgets."""
+        if not self._any_scan_running() or self._running_job is None:
+            self._update_queue_banner()
+            return
+
+        spinner = _SPINNER_FRAMES[self._spinner_idx % len(_SPINNER_FRAMES)]
+        elapsed = _format_elapsed(time.perf_counter() - self._scan_started_at)
+        pct = int(round(self._scan_permille / 10.0))
+        detail = self._scan_live_detail or tr(
+            "Scanning \"{name}\"  •  {done}/{total} file(s)",
+            name=self._running_job.session_name,
+            done=self._scan_done_files,
+            total=max(1, self._scan_total_files),
+        )
+
+        # 1. Persistent bottom banner (always visible regardless of which session/view user is on)
+        self._queue_banner.setVisible(True)
+        self._lbl_bg_spinner.setText(spinner)
+        self._lbl_bg_status.setText(
+            tr("Scanning \"{name}\"  •  {detail}", name=self._running_job.session_name, detail=detail)
+        )
+        if self._scan_warming_up:
+            self._bg_progress.setRange(0, 0)
+            self._lbl_bg_elapsed.setText(elapsed)
+        else:
+            if self._bg_progress.maximum() == 0:
+                self._bg_progress.setRange(0, 1000)
+            self._bg_progress.setValue(self._scan_permille)
+            self._lbl_bg_elapsed.setText(f"{pct}%  •  {elapsed}")
+
+        # 2. Inline progress widgets inside the currently scanning session's Documents tab
+        viewing_running = (
+            self._active_session is not None
+            and self._active_session.id == self._running_job.session_id
+            and self._main_stack.currentIndex() == 2
+        )
+        self._btn_bg_jump.setVisible(not viewing_running)
+        if viewing_running:
+            self._lbl_scan_status.setVisible(True)
+            self._lbl_scan_status.setText(f"{spinner}  {detail}  ({elapsed})")
+            self._progress.setVisible(True)
+            if self._scan_warming_up:
+                self._progress.setRange(0, 0)
+            else:
+                if self._progress.maximum() == 0:
+                    self._progress.setRange(0, 1000)
+                self._progress.setValue(self._scan_permille)
+            # Keep active row spinners alive in column 1
+            for row_idx, rtxt in list(self._row_stage_text.items()):
+                if 0 <= row_idx < self._table.rowCount():
+                    item = self._table.item(row_idx, 1)
+                    if item is not None:
+                        item.setText(f"{spinner} {rtxt}")
+
+    def _update_queue_banner(self) -> None:
+        running = self._any_scan_running()
+        q_len = len(self._scan_queue)
+        self._queue_banner.setVisible(running or q_len > 0)
+        if q_len > 0:
+            self._btn_bg_queue.setVisible(True)
+            self._btn_bg_queue.setText(f"⏳ {tr('Queue ({n})', n=q_len)}")
+        else:
+            self._btn_bg_queue.setVisible(False)
+        if running:
+            self._sync_live_progress_widgets()
 
     def _selected_doc_rows(self) -> list[int]:
         return sorted({idx.row() for idx in self._table.selectionModel().selectedRows()})
@@ -1327,21 +1921,45 @@ class MainWindow(QMainWindow):
     def _update_action_buttons(self) -> None:
         if self._active_session is None:
             return
+        sid = self._active_session.id
         docs = self._active_session.documents
         scanned_rows = [i for i, d in enumerate(docs) if d.pages]
         has_unscanned = any(not d.pages for d in docs)
+        is_running_this = self._is_session_running(sid)
+        qpos = self._queue_position(sid)
 
-        if not docs or has_unscanned:
-            self._btn_scan_review.setText(tr("Analyze Documents"))
-            self._btn_scan_review.setToolTip(tr("Detect personal information and rules across your documents"))
+        self._lbl_scan_status.setVisible(is_running_this)
+        self._progress.setVisible(is_running_this)
+        self._btn_cancel.setVisible(is_running_this)
+        self._btn_cancel.setEnabled(is_running_this)
+
+        if is_running_this:
+            self._btn_scan_review.setEnabled(False)
+            self._btn_scan_review.setText(tr("Scanning..."))
+            self._btn_scan_review.setToolTip(tr("Scanning documents..."))
+        elif qpos > 0:
+            self._btn_scan_review.setEnabled(True)
+            self._btn_scan_review.setText(tr("⏳ Queued (#{pos}) — Remove", pos=qpos))
+            self._btn_scan_review.setToolTip(tr("Click to remove this session from the processing queue"))
+        elif not docs or has_unscanned:
+            self._btn_scan_review.setEnabled(True)
+            if self._any_scan_running() and docs:
+                self._btn_scan_review.setText(tr("+ Add to Queue"))
+                self._btn_scan_review.setToolTip(
+                    tr("Queue this session to analyze automatically right after the current scan finishes")
+                )
+            else:
+                self._btn_scan_review.setText(tr("Analyze Documents"))
+                self._btn_scan_review.setToolTip(tr("Detect personal information and rules across your documents"))
         else:
+            self._btn_scan_review.setEnabled(True)
             self._btn_scan_review.setText(tr("Review All Documents"))
             self._btn_scan_review.setToolTip(tr("Open the interactive document reviewer"))
 
         approved_cnt = sum(
             1 for d in docs if d.pages and d.result.status in ("approved", "redacted")
         )
-        self._btn_export_zip.setEnabled(bool(scanned_rows))
+        self._btn_export_zip.setEnabled(bool(scanned_rows) and not is_running_this)
         if approved_cnt > 0:
             self._btn_export_zip.setText(tr("Export Approved ({n}) (.zip)...", n=approved_cnt))
             self._btn_export_zip.setToolTip(tr("Export all {n} approved document(s) into one ZIP archive", n=approved_cnt))

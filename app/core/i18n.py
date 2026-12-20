@@ -849,6 +849,44 @@ PL_TRANSLATIONS: dict[str, str] = {
     ),
     "Logo / stamp name (e.g. Company Logo)": "Nazwa logo / pieczątki (np. Logo firmy)",
     "Drawn Box": "Narysowana ramka",
+    # --- Parallel Processing, Live Heartbeat Progress & Multi-Session Queue ---
+    "+ Add to Queue": "+ Dodaj do kolejki",
+    "Queue this session to analyze automatically right after the current scan finishes": (
+        "Dodaj tę sesję do kolejki — analiza ruszy automatycznie po zakończeniu bieżącego skanowania"
+    ),
+    "⏳ Queued (#{pos}) — Remove": "⏳ W kolejce (#{pos}) — Usuń",
+    "Click to remove this session from the processing queue": "Kliknij, aby usunąć tę sesję z kolejki przetwarzania",
+    "Added \"{name}\" to processing queue (#{pos}).": "Dodano sesję „{name}” do kolejki przetwarzania (#{pos}).",
+    "Removed \"{name}\" from processing queue.": "Usunięto sesję „{name}” z kolejki przetwarzania.",
+    "Queue ({n})": "Kolejka ({n})",
+    "Clear Queue": "Wyczyść kolejkę",
+    "Remove \"{name}\" from Queue": "Usuń „{name}” z kolejki",
+    "Open": "Otwórz",
+    "Switch to the currently scanning session": "Przejdź do aktualnie skanowanej sesji",
+    "Loading offline AI && OCR models...": "Ładowanie lokalnych modeli AI i OCR...",
+    "Loading models...": "Ładowanie modeli...",
+    "Reading page {cur}/{tot}...": "Odczyt strony {cur}/{tot}...",
+    "OCR page {cur}/{tot}...": "OCR strony {cur}/{tot}...",
+    "Detecting info {cur}/{tot}...": "Wykrywanie danych {cur}/{tot}...",
+    "Matching logos {cur}/{tot}...": "Dopasowywanie logo {cur}/{tot}...",
+    "OCR {cur}/{tot}": "OCR {cur}/{tot}",
+    "Reading {cur}/{tot}": "Odczyt {cur}/{tot}",
+    "Detecting {cur}/{tot}": "Wykrywanie {cur}/{tot}",
+    "Logos {cur}/{tot}": "Logo {cur}/{tot}",
+    "Scanning \"{name}\"  •  {detail}": "Skanowanie „{name}”  •  {detail}",
+    "Scanning \"{name}\"  •  {done}/{total} file(s)": "Skanowanie „{name}”  •  {done}/{total} plik(ów)",
+    "Finished \"{name}\" — ready for review.": "Zakończono „{name}” — gotowe do przeglądu.",
+    "Finished \"{name}\" — starting next queued session...": (
+        "Zakończono „{name}” — uruchamianie kolejnej sesji z kolejki..."
+    ),
+    "Scan cancelled for \"{name}\".": "Anulowano skanowanie sesji „{name}”.",
+    "Session Currently Scanning": "Sesja jest w trakcie skanowania",
+    "\"{name}\" is currently being scanned. Cancel the scan first before deleting it.": (
+        "Sesja „{name}” jest właśnie skanowana. Najpierw anuluj skanowanie, zanim ją usuniesz."
+    ),
+    "Queued #{pos}": "W kolejce #{pos}",
+    "Scanning {pct}%": "Skanowanie {pct}%",
+    "Starting...": "Uruchamianie...",
     (
         "<b>How to review a document:</b><br>"
         "• <b>Click</b> any highlight to select it and show its corner resize handles.<br>"

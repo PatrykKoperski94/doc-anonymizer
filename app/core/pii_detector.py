@@ -166,6 +166,10 @@ class PiiDetector:
         self._analyzer = None
         self._loaded_languages: list[str] = []
 
+    @property
+    def is_loaded(self) -> bool:
+        return self._analyzer is not None or self._spacy_dir in _ANALYZER_CACHE
+
     def _resolve_spacy_model_ref(self, model_name: str) -> str:
         """Prefer vendored local model directory; fall back to installed package name."""
         vendored = self._spacy_dir / model_name
@@ -334,17 +338,18 @@ class PiiDetector:
                 langs_to_run = [detect_segment_language(seg_text, policy.languages, default_lang=page_default_lang)]
 
             for lang in langs_to_run:
-                supported = set(self._analyzer.get_supported_entities(language=lang))
-                lang_entities = [e for e in entities if e in supported] if entities else None
-                if entities is not None and not lang_entities:
-                    continue
+                with _ANALYZER_LOCK:
+                    supported = set(self._analyzer.get_supported_entities(language=lang))
+                    lang_entities = [e for e in entities if e in supported] if entities else None
+                    if entities is not None and not lang_entities:
+                        continue
 
-                results = self._analyzer.analyze(
-                    text=seg_text,
-                    language=lang,
-                    entities=lang_entities,
-                    score_threshold=policy.pii_confidence_threshold,
-                )
+                    results = self._analyzer.analyze(
+                        text=seg_text,
+                        language=lang,
+                        entities=lang_entities,
+                        score_threshold=policy.pii_confidence_threshold,
+                    )
                 for res in results:
                     if res.end <= res.start:
                         continue

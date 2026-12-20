@@ -1,0 +1,139 @@
+"""Automated tests for parallelized OCR, per-page progress callbacks, and multi-session scan queueing."""
+
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pymupdf as fitz
+from PIL import Image, ImageDraw, ImageFont
+from PySide6.QtWidgets import QApplication
+
+from app.core.models import PolicyConfig
+from app.core.pipeline import AnonymizerPipeline
+from app.core.session_store import SessionDocument, SessionStore
+from app.core.models import FileProcessResult
+from app.ui.main_window import MainWindow
+
+
+def _make_multipage_scanned_pdf(path: Path, page_count: int = 4) -> Path:
+    """Create a multi-page image-only (scanned) PDF containing clear PII on each page."""
+    doc = fitz.open()
+    for i in range(page_count):
+        img = Image.new("RGB", (900, 420), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        font = ImageFont.load_default()
+        draw.text((40, 60), f"PAGE {i + 1} CONFIDENTIAL CONTRACT", fill=(0, 0, 0), font=font)
+        draw.text((40, 120), f"Client: Jan Kowalski", fill=(0, 0, 0), font=font)
+        draw.text((40, 180), f"Email: jan.kowalski{i}@demo-example.pl", fill=(0, 0, 0), font=font)
+        draw.text((40, 240), f"Phone: +48 601 234 56{i}", fill=(0, 0, 0), font=font)
+
+        import io
+
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        page = doc.new_page(width=595, height=280)
+        page.insert_image(fitz.Rect(0, 0, 595, 280), stream=buf.getvalue())
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def _make_digital_pdf(path: Path, text: str) -> Path:
+    doc = fitz.open()
+    p = doc.new_page()
+    p.insert_text((50, 72), text, fontsize=12)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def test_parallel_multipage_ocr_and_granular_progress_callbacks(tmp_path) -> None:
+    """Multi-page scanned PDF runs parallel OCR across pool workers and emits per-page progress."""
+    pdf_path = _make_multipage_scanned_pdf(tmp_path / "scanned_4p.pdf", page_count=4)
+    pipeline = AnonymizerPipeline(feedback_store_path=tmp_path / "rl.json")
+    policy = PolicyConfig()
+
+    events: list[tuple[str, int, int]] = []
+    analysis = pipeline.analyze_document(
+        pdf_path,
+        policy=policy,
+        on_progress=lambda stage, cur, tot: events.append((stage, cur, tot)),
+    )
+
+    assert len(analysis.pages) == 4
+    assert [p.page_index for p in analysis.pages] == [0, 1, 2, 3]
+    assert all(p.is_scanned for p in analysis.pages)
+    # Per-page OCR and per-page detect progress events must be emitted for every page (1..4)
+    ocr_events = [e for e in events if e[0] == "ocr"]
+    detect_events = [e for e in events if e[0] == "detect"]
+    assert len(ocr_events) == 4
+    assert {e[1] for e in ocr_events} == {1, 2, 3, 4}
+    assert len(detect_events) == 4
+    assert [e[1] for e in detect_events] == [1, 2, 3, 4]
+
+
+def test_multi_session_queue_processes_sequentially_in_background(tmp_path, monkeypatch) -> None:
+    """Queuing Session B while Session A is scanning processes both automatically without blocking UI."""
+    monkeypatch.setenv("AUTO_ANONYMIZER_DATA_DIR", str(tmp_path / "user_data"))
+    from app.core.i18n import set_language
+
+    set_language("en")
+    app = QApplication.instance() or QApplication([])
+
+    pdf_a1 = _make_digital_pdf(tmp_path / "a1.pdf", "Client: Anna Nowak, email anna.nowak@demo.pl")
+    pdf_a2 = _make_digital_pdf(tmp_path / "a2.pdf", "Client: Piotr Zielinski, phone +48 600 111 222")
+    pdf_b1 = _make_digital_pdf(tmp_path / "b1.pdf", "Contractor: Acme Systems Ltd., contact john.smith@acme.example")
+
+    store = SessionStore(sessions_dir=tmp_path / "sessions")
+    sess_a = store.create_session(name="Batch Alpha")
+    sess_a.documents = [
+        SessionDocument(input_path=str(pdf_a1), result=FileProcessResult(input_path=str(pdf_a1), status="queued")),
+        SessionDocument(input_path=str(pdf_a2), result=FileProcessResult(input_path=str(pdf_a2), status="queued")),
+    ]
+    store.save_session(sess_a)
+
+    sess_b = store.create_session(name="Batch Beta")
+    sess_b.documents = [
+        SessionDocument(input_path=str(pdf_b1), result=FileProcessResult(input_path=str(pdf_b1), status="queued")),
+    ]
+    store.save_session(sess_b)
+
+    pipeline = AnonymizerPipeline(feedback_store_path=tmp_path / "rl.json")
+    win = MainWindow(session_store=store, pipeline=pipeline)
+    try:
+        # Start Session A (open_review_after=False so headless test doesn't block in modal exec)
+        win._open_session_by_id(sess_a.id)
+        win._enqueue_or_start_job(sess_a, reanalyze_cached_only=False, open_review_after=False)
+        assert win._running_job is not None
+        assert win._running_job.session_id == sess_a.id
+        assert win._heartbeat_timer.isActive()
+
+        # Switch to Session B immediately while A is scanning and queue B!
+        win._open_session_by_id(sess_b.id)
+        assert win._active_session is not None and win._active_session.id == sess_b.id
+        win._enqueue_or_start_job(sess_b, reanalyze_cached_only=False, open_review_after=False)
+
+        # Wait for both Session A and queued Session B to complete
+        deadline = time.perf_counter() + 45.0
+        while (win._any_scan_running() or win._scan_queue) and time.perf_counter() < deadline:
+            app.processEvents()
+            time.sleep(0.05)
+
+        assert not win._any_scan_running()
+        assert not win._scan_queue
+        assert not win._heartbeat_timer.isActive()
+
+        # Verify both sessions were persisted with full pages & PII detections!
+        reloaded_a = store.load_session(sess_a.id)
+        reloaded_b = store.load_session(sess_b.id)
+        assert reloaded_a is not None and all(d.pages for d in reloaded_a.documents)
+        assert reloaded_b is not None and all(d.pages for d in reloaded_b.documents)
+        assert any(d.matches for d in reloaded_a.documents)
+        assert any(d.matches for d in reloaded_b.documents)
+    finally:
+        win.close()
+        app.processEvents()

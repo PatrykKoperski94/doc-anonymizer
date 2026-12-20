@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -28,6 +29,7 @@ class SemanticMatcher:
         self._example_cache: dict[tuple[str, ...], np.ndarray] = {}
         self._sentence_cache: dict[str, np.ndarray] = {}
         self._max_sentence_cache: int = 1024
+        self._lock = threading.Lock()
 
     @property
     def is_model_available(self) -> bool:
@@ -57,26 +59,27 @@ class SemanticMatcher:
         if not texts:
             return np.empty((0, 0), dtype=np.float32)
 
-        missing: list[str] = []
-        seen_missing: set[str] = set()
-        for t in texts:
-            if t not in self._sentence_cache and t not in seen_missing:
-                missing.append(t)
-                seen_missing.add(t)
+        with self._lock:
+            missing: list[str] = []
+            seen_missing: set[str] = set()
+            for t in texts:
+                if t not in self._sentence_cache and t not in seen_missing:
+                    missing.append(t)
+                    seen_missing.add(t)
 
-        if missing:
-            self._ensure_loaded()
-            assert self._model is not None
-            vecs = np.array(list(self._model.embed(missing)), dtype=np.float32)
-            norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-            norms = np.where(norms == 0, 1.0, norms)
-            normed = vecs / norms
-            if len(self._sentence_cache) + len(missing) > self._max_sentence_cache:
-                self._sentence_cache.clear()
-            for txt, vec in zip(missing, normed):
-                self._sentence_cache[txt] = vec
+            if missing:
+                self._ensure_loaded()
+                assert self._model is not None
+                vecs = np.array(list(self._model.embed(missing)), dtype=np.float32)
+                norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+                norms = np.where(norms == 0, 1.0, norms)
+                normed = vecs / norms
+                if len(self._sentence_cache) + len(missing) > self._max_sentence_cache:
+                    self._sentence_cache.clear()
+                for txt, vec in zip(missing, normed):
+                    self._sentence_cache[txt] = vec
 
-        return np.stack([self._sentence_cache[t] for t in texts], axis=0)
+            return np.stack([self._sentence_cache[t] for t in texts], axis=0)
 
     def score_sentences(
         self,
@@ -89,9 +92,11 @@ class SemanticMatcher:
             return [0.0] * len(sentences)
 
         cache_key = tuple(clean_examples)
-        if cache_key not in self._example_cache:
-            self._example_cache[cache_key] = self.embed_texts(clean_examples)
-        example_vecs = self._example_cache[cache_key]
+        example_vecs = self._example_cache.get(cache_key)
+        if example_vecs is None:
+            example_vecs = self.embed_texts(clean_examples)
+            with self._lock:
+                self._example_cache[cache_key] = example_vecs
 
         sent_vecs = self.embed_texts(sentences)
         # Cosine similarity matrix: (len(sentences), len(examples))

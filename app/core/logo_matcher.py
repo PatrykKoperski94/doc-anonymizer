@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import io
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import cv2
 import numpy as np
@@ -203,42 +205,18 @@ class LogoMatcher:
 
         return _nms_boxes(candidates, iou_threshold=0.28)[:max_hits_per_page]
 
-    def find_matches_on_page(
+    def _match_decoded_on_rgb(
         self,
-        doc: fitz.Document,
+        rgb: np.ndarray,
         page_info: PageContent,
-        templates: list[LogoTemplate],
+        decoded: list[tuple[LogoTemplate, np.ndarray]],
     ) -> list[DetectionMatch]:
-        """Run all enabled LogoTemplates against a single rendered PDF page."""
-        active = [t for t in templates if t.enabled and t.image_b64]
-        if not active:
-            return []
-
-        decoded: list[tuple[LogoTemplate, np.ndarray]] = []
-        for t in active:
-            bgr = decode_logo_template_bgr(t)
-            if bgr is not None:
-                decoded.append((t, bgr))
-        if not decoded:
-            return []
-
-        pdf_page = doc[page_info.page_index]
-        extra_rot = int(getattr(page_info, "rotation", 0)) % 360
-        orig_rot = int(pdf_page.rotation)
-        if extra_rot:
-            pdf_page.set_rotation((orig_rot + extra_rot) % 360)
-        try:
-            pix = pdf_page.get_pixmap(dpi=self.dpi, alpha=False)
-        finally:
-            if extra_rot:
-                pdf_page.set_rotation(orig_rot)
-
-        rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
         page_bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
         page_gray = cv2.cvtColor(page_bgr, cv2.COLOR_BGR2GRAY)
 
-        scale_x = page_info.width / float(max(1, pix.width))
-        scale_y = page_info.height / float(max(1, pix.height))
+        h, w = rgb.shape[:2]
+        scale_x = page_info.width / float(max(1, w))
+        scale_y = page_info.height / float(max(1, h))
 
         matches: list[DetectionMatch] = []
         for tmpl, tmpl_bgr in decoded:
@@ -273,17 +251,91 @@ class LogoMatcher:
                 )
         return matches
 
+    def _render_page_rgb(self, doc: fitz.Document, page_info: PageContent) -> np.ndarray:
+        pdf_page = doc[page_info.page_index]
+        extra_rot = int(getattr(page_info, "rotation", 0)) % 360
+        orig_rot = int(pdf_page.rotation)
+        if extra_rot:
+            pdf_page.set_rotation((orig_rot + extra_rot) % 360)
+        try:
+            pix = pdf_page.get_pixmap(dpi=self.dpi, alpha=False)
+        finally:
+            if extra_rot:
+                pdf_page.set_rotation(orig_rot)
+        return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
+
+    def find_matches_on_page(
+        self,
+        doc: fitz.Document,
+        page_info: PageContent,
+        templates: list[LogoTemplate],
+    ) -> list[DetectionMatch]:
+        """Run all enabled LogoTemplates against a single rendered PDF page."""
+        active = [t for t in templates if t.enabled and t.image_b64]
+        if not active:
+            return []
+
+        decoded: list[tuple[LogoTemplate, np.ndarray]] = []
+        for t in active:
+            bgr = decode_logo_template_bgr(t)
+            if bgr is not None:
+                decoded.append((t, bgr))
+        if not decoded:
+            return []
+
+        rgb = self._render_page_rgb(doc, page_info)
+        return self._match_decoded_on_rgb(rgb, page_info, decoded)
+
     def find_matches_in_doc(
         self,
         doc: fitz.Document,
         pages: list[PageContent],
         templates: list[LogoTemplate],
+        on_page_progress: Optional[Callable[[int, int, str], None]] = None,
+        max_workers: Optional[int] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> list[DetectionMatch]:
-        """Run all enabled LogoTemplates across every page in doc."""
+        """Run all enabled LogoTemplates across every page in doc (parallelized across CPU cores)."""
         active = [t for t in templates if t.enabled and t.image_b64]
-        if not active:
+        if not active or not pages:
             return []
+
+        decoded: list[tuple[LogoTemplate, np.ndarray]] = []
+        for t in active:
+            bgr = decode_logo_template_bgr(t)
+            if bgr is not None:
+                decoded.append((t, bgr))
+        if not decoded:
+            return []
+
+        total = len(pages)
+        workers = max(1, min(4, int(max_workers if max_workers is not None else (os.cpu_count() or 4) // 2 or 2)))
         all_hits: list[DetectionMatch] = []
-        for page_info in pages:
-            all_hits.extend(self.find_matches_on_page(doc, page_info, active))
+
+        if total == 1 or workers == 1:
+            for idx, page_info in enumerate(pages, start=1):
+                if cancel_check is not None and cancel_check():
+                    break
+                rgb = self._render_page_rgb(doc, page_info)
+                all_hits.extend(self._match_decoded_on_rgb(rgb, page_info, decoded))
+                if on_page_progress is not None:
+                    on_page_progress(idx, total, "logos")
+            return all_hits
+
+        done = 0
+        chunk_size = max(4, workers * 3)
+        for start in range(0, total, chunk_size):
+            if cancel_check is not None and cancel_check():
+                break
+            chunk_pages = pages[start : start + chunk_size]
+            rendered = [(p, self._render_page_rgb(doc, p)) for p in chunk_pages]
+            with ThreadPoolExecutor(max_workers=min(workers, len(rendered))) as pool:
+                futs = [pool.submit(self._match_decoded_on_rgb, rgb, p, decoded) for p, rgb in rendered]
+                for fut in as_completed(futs):
+                    all_hits.extend(fut.result())
+                    done += 1
+                    if on_page_progress is not None:
+                        on_page_progress(done, total, "logos")
+
+        all_hits.sort(key=lambda m: (m.page_index, m.start_char))
         return all_hits
