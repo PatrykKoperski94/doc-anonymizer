@@ -22,8 +22,9 @@ All included executables (`pythonw.exe` and Qt/ONNX libraries) are official digi
 ## Key Features
 
 - **Persistent Sessions & Multi-Session Background Queue:** Name, search, browse, reopen, edit, and re-export batches anytime. Queue multiple sessions to process automatically back-to-back while you set up new batches or review finished sessions — with a live spinner, per-page stage readout (model load, OCR, PII detection, logo matching), smooth sub-file progress bar, and elapsed timer.
-- **Parallelized Offline Processing & True Destructive Visual Redaction:**
-  - *Parallel OCR & Logo Matching:* Uses a RAM-safe multi-worker ONNX pool with tuned CPU threading to OCR multiple pages and multiple files in parallel (~2.4× faster on scanned batches) alongside parallel multi-scale OpenCV logo matching.
+- **GPU-Accelerated & Parallelized Offline Processing:**
+  - *Hybrid GPU + CPU OCR (`DirectML` + `OpenCL`):* Runs offline OCR on Windows DirectX 12 GPUs (Intel Iris Xe / Arc, AMD Radeon, or NVIDIA — zero CUDA/driver installs) paired with tuned CPU workers in a priority pool, with automatic silent CPU fallback.
+  - *Coarse-to-Fine OpenCL Logo Matching & Batched NER:* 2-stage pyramid OpenCL logo detection (~5–10× faster), batched same-language EN/PL NER (~2× faster), parallel multi-page **Rotate All Pages**, silent startup model pre-warming, and configurable **Parallel Workers**, **OCR DPI (150/200)**, and **GPU Acceleration** toggle in **⚙ Settings → Export & Performance**.
   - *Digital PDFs:* Strips underlying text inside redaction boxes using PyMuPDF and scrubs document & XMP XML metadata.
   - *Scanned PDFs & Images:* Offline ONNX OCR (RapidOCR Latin EN/PL), burns solid black rectangles directly into pixels with zero hidden text behind boxes, and exports anonymized `.docx` transcriptions for images.
 - **Default Personal Information (EN + PL):**

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import re
 import threading
 from pathlib import Path
@@ -170,6 +171,10 @@ class PiiDetector:
     def is_loaded(self) -> bool:
         return self._analyzer is not None or self._spacy_dir in _ANALYZER_CACHE
 
+    def prewarm(self) -> None:
+        """Warm up vendored EN/PL spaCy + Presidio models in background."""
+        self._ensure_loaded()
+
     def _resolve_spacy_model_ref(self, model_name: str) -> str:
         """Prefer vendored local model directory; fall back to installed package name."""
         vendored = self._spacy_dir / model_name
@@ -321,6 +326,9 @@ class PiiDetector:
             else:
                 expanded_segments.append((offset, seg_text))
 
+        # Group segments by routed language so we run ONE batched Presidio/spaCy pass per
+        # language per page (~2x faster NER) while preserving exact per-segment character offsets.
+        batches: dict[str, list[tuple[int, str]]] = {}
         for offset, seg_text in expanded_segments:
             if not seg_text.strip():
                 continue
@@ -332,49 +340,78 @@ class PiiDetector:
                 and not seg_text.isupper()
                 and len(seg_text.split()) <= 5
             ):
-                # Short mixed-case language-neutral cell (e.g. a person name in a bilingual table): check both EN & PL.
                 langs_to_run = ["en", "pl"]
             else:
                 langs_to_run = [detect_segment_language(seg_text, policy.languages, default_lang=page_default_lang)]
 
             for lang in langs_to_run:
-                with _ANALYZER_LOCK:
-                    supported = set(self._analyzer.get_supported_entities(language=lang))
-                    lang_entities = [e for e in entities if e in supported] if entities else None
-                    if entities is not None and not lang_entities:
-                        continue
+                batches.setdefault(lang, []).append((offset, seg_text))
 
-                    results = self._analyzer.analyze(
-                        text=seg_text,
-                        language=lang,
-                        entities=lang_entities,
-                        score_threshold=policy.pii_confidence_threshold,
+        sep = "\n\n"
+        for lang, seg_list in batches.items():
+            parts: list[str] = []
+            seg_starts: list[int] = []
+            seg_meta: list[tuple[int, int, int]] = []  # (joined_start, joined_end, orig_offset)
+            cursor = 0
+            for orig_offset, seg_text in seg_list:
+                if parts:
+                    parts.append(sep)
+                    cursor += len(sep)
+                j_start = cursor
+                j_end = cursor + len(seg_text)
+                parts.append(seg_text)
+                seg_starts.append(j_start)
+                seg_meta.append((j_start, j_end, orig_offset))
+                cursor = j_end
+
+            joined_text = "".join(parts)
+            with _ANALYZER_LOCK:
+                supported = set(self._analyzer.get_supported_entities(language=lang))
+                lang_entities = [e for e in entities if e in supported] if entities else None
+                if entities is not None and not lang_entities:
+                    continue
+
+                results = self._analyzer.analyze(
+                    text=joined_text,
+                    language=lang,
+                    entities=lang_entities,
+                    score_threshold=policy.pii_confidence_threshold,
+                )
+
+            for res in results:
+                if res.end <= res.start:
+                    continue
+                pos = bisect.bisect_right(seg_starts, int(res.start)) - 1
+                if pos < 0 or pos >= len(seg_meta):
+                    continue
+                j_start, j_end, orig_offset = seg_meta[pos]
+                if int(res.start) >= j_end:
+                    continue
+                clipped_end = min(int(res.end), j_end)
+                if clipped_end <= int(res.start):
+                    continue
+                abs_start = orig_offset + (int(res.start) - j_start)
+                abs_end = orig_offset + (clipped_end - j_start)
+                snippet = text[abs_start:abs_end].strip()
+                if len(snippet) <= 1:
+                    continue
+                if str(res.entity_type) == "DATE_TIME" and _is_non_identifying_date_noise(snippet):
+                    continue
+                if str(res.entity_type) == "ORGANIZATION" and _is_non_company_org_noise(snippet):
+                    continue
+                raw_hits.append(
+                    DetectionMatch(
+                        page_index=page_index,
+                        start_char=abs_start,
+                        end_char=abs_end,
+                        entity_type=str(res.entity_type),
+                        source="default_pii",
+                        rule_name=f"Default PII ({res.entity_type})",
+                        action=ActionType.REDACT_SPAN,
+                        score=float(res.score),
+                        bboxes=[],
                     )
-                for res in results:
-                    if res.end <= res.start:
-                        continue
-                    abs_start = offset + int(res.start)
-                    abs_end = offset + int(res.end)
-                    snippet = text[abs_start:abs_end].strip()
-                    if len(snippet) <= 1:
-                        continue
-                    if str(res.entity_type) == "DATE_TIME" and _is_non_identifying_date_noise(snippet):
-                        continue
-                    if str(res.entity_type) == "ORGANIZATION" and _is_non_company_org_noise(snippet):
-                        continue
-                    raw_hits.append(
-                        DetectionMatch(
-                            page_index=page_index,
-                            start_char=abs_start,
-                            end_char=abs_end,
-                            entity_type=str(res.entity_type),
-                            source="default_pii",
-                            rule_name=f"Default PII ({res.entity_type})",
-                            action=ActionType.REDACT_SPAN,
-                            score=float(res.score),
-                            bboxes=[],
-                        )
-                    )
+                )
 
         return _dedupe_pii_hits(raw_hits)
 

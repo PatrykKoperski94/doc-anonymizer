@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 import uuid
@@ -319,6 +320,18 @@ class SessionScanWorker(QThread):
         self.scan_finished.emit(self.session_id, self._open_review_after, self._cancelled)
 
 
+class ModelPrewarmWorker(QThread):
+    """Silently pre-warms offline OCR & EN/PL NER models in the background after window launch."""
+
+    def __init__(self, pipeline: AnonymizerPipeline, policy: PolicyConfig) -> None:
+        super().__init__()
+        self._pipeline = pipeline
+        self._policy = policy
+
+    def run(self) -> None:
+        self._pipeline.prewarm_models(self._policy)
+
+
 class MainWindow(QMainWindow):
     """Non-technical, session-oriented desktop window."""
 
@@ -335,12 +348,14 @@ class MainWindow(QMainWindow):
 
         self._pipeline = pipeline or AnonymizerPipeline()
         self._global_policy = load_policy()
+        self._pipeline.configure_from_policy(self._global_policy)
         self._session_store = session_store or SessionStore()
         self._analytics = analytics_store or AnalyticsStore()
         self._sessions: list[SessionData] = []
         self._filtered_sessions: list[SessionData] = []
         self._active_session: Optional[SessionData] = None
         self._worker: Optional[SessionScanWorker] = None
+        self._prewarm_worker: Optional[ModelPrewarmWorker] = None
 
         # Multi-session background queue + live heartbeat state
         self._scan_queue: list[QueuedScanJob] = []
@@ -367,6 +382,20 @@ class MainWindow(QMainWindow):
         self._reload_sessions_index()
         self._show_welcome_page()
 
+        # Silently warm up offline OCR & NER models right after the UI appears so first scan is instant
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            QTimer.singleShot(800, self._start_background_prewarm)
+
+    def _start_background_prewarm(self) -> None:
+        if self._any_scan_running():
+            return
+        if self._pipeline.ocr_engine.is_loaded and self._pipeline.pii_detector.is_loaded:
+            return
+        if self._prewarm_worker is not None and self._prewarm_worker.isRunning():
+            return
+        self._prewarm_worker = ModelPrewarmWorker(self._pipeline, self._global_policy.model_copy(deep=True))
+        self._prewarm_worker.start()
+
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
         apply_win11_frameless_polish(self)
@@ -377,6 +406,8 @@ class MainWindow(QMainWindow):
         if self._worker is not None and self._worker.isRunning():
             self._worker.cancel()
             self._worker.wait(3000)
+        if self._prewarm_worker is not None and self._prewarm_worker.isRunning():
+            self._prewarm_worker.wait(1500)
         super().closeEvent(event)
 
     # ------------------------------------------------------------------
@@ -1271,6 +1302,7 @@ class MainWindow(QMainWindow):
 
     def _on_global_policy_changed(self, policy: PolicyConfig) -> None:
         self._global_policy = policy
+        self._pipeline.configure_from_policy(policy)
         save_policy(policy)
 
     # ------------------------------------------------------------------

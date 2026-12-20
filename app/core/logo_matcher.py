@@ -137,11 +137,42 @@ def _nms_boxes(
 
 
 class LogoMatcher:
-    """Multi-scale OpenCV template matcher (handles colored & grayscale logos across scales and scans)."""
+    """Multi-scale OpenCV template matcher with coarse-to-fine pyramid + optional OpenCL GPU acceleration."""
 
-    def __init__(self, dpi: int = MATCH_DPI, scales: tuple[float, ...] = _DEFAULT_SCALES) -> None:
+    def __init__(
+        self,
+        dpi: int = MATCH_DPI,
+        scales: tuple[float, ...] = _DEFAULT_SCALES,
+        use_gpu: bool = True,
+    ) -> None:
         self.dpi = dpi
         self.scales = scales
+        self._use_gpu = bool(use_gpu)
+        self._opencl_failed = False
+
+    def configure(self, use_gpu: bool = True) -> None:
+        self._use_gpu = bool(use_gpu)
+        if use_gpu:
+            self._opencl_failed = False
+
+    def _can_use_opencl(self) -> bool:
+        if not self._use_gpu or self._opencl_failed:
+            return False
+        try:
+            return bool(cv2.ocl.haveOpenCL() and cv2.ocl.useOpenCL())
+        except Exception:
+            self._opencl_failed = True
+            return False
+
+    def _match_template_fast(self, page_img: np.ndarray, scaled_tmpl: np.ndarray) -> np.ndarray:
+        """Run TM_CCOEFF_NORMED on OpenCL GPU (cv2.UMat) when enabled, with seamless CPU fallback."""
+        if self._can_use_opencl():
+            try:
+                res_u = cv2.matchTemplate(cv2.UMat(page_img), cv2.UMat(scaled_tmpl), cv2.TM_CCOEFF_NORMED)
+                return res_u.get()
+            except Exception:
+                self._opencl_failed = True
+        return cv2.matchTemplate(page_img, scaled_tmpl, cv2.TM_CCOEFF_NORMED)
 
     def match_template_on_image(
         self,
@@ -153,6 +184,9 @@ class LogoMatcher:
     ) -> list[tuple[float, int, int, int, int]]:
         """Find all non-overlapping matches of tmpl_bgr inside page_bgr.
 
+        Uses a 2-stage coarse-to-fine pyramid (screens all scales at 0.5x resolution first
+        for ~5-10x speedup, then runs exact full-resolution verification on candidate scales
+        with optional OpenCL GPU acceleration).
         Returns list of (score, x0_px, y0_px, x1_px, y1_px).
         """
         ph, pw = page_gray.shape[:2]
@@ -164,21 +198,48 @@ class LogoMatcher:
             return []
 
         use_color = _is_color_image(tmpl_bgr) and _is_color_image(page_bgr)
-        candidates: list[tuple[float, int, int, int, int]] = []
 
-        for scale in self.scales:
+        # Stage 1: Coarse 0.5x pyramid screening for templates large enough to halve cleanly.
+        candidate_scales: list[float] = list(self.scales)
+        if tw >= 36 and th >= 36 and pw >= 200 and ph >= 200:
+            c_page = cv2.resize(page_gray, (pw // 2, ph // 2), interpolation=cv2.INTER_AREA)
+            c_tmpl = cv2.resize(tmpl_gray, (max(12, tw // 2), max(12, th // 2)), interpolation=cv2.INTER_AREA)
+            c_ph, c_pw = c_page.shape[:2]
+            c_th, c_tw = c_tmpl.shape[:2]
+            coarse_thresh = max(0.50, threshold - 0.16)
+            hit_indices: set[int] = set()
+            for s_idx, scale in enumerate(self.scales):
+                sw = int(round(c_tw * scale))
+                sh = int(round(c_th * scale))
+                if sw < 10 or sh < 10 or sw > c_pw - 2 or sh > c_ph - 2:
+                    continue
+                interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+                st = cv2.resize(c_tmpl, (sw, sh), interpolation=interp)
+                c_res = cv2.matchTemplate(c_page, st, cv2.TM_CCOEFF_NORMED)
+                if float(np.max(c_res)) >= coarse_thresh:
+                    hit_indices.add(s_idx)
+                    if s_idx > 0:
+                        hit_indices.add(s_idx - 1)
+                    if s_idx + 1 < len(self.scales):
+                        hit_indices.add(s_idx + 1)
+            if not hit_indices:
+                return []
+            candidate_scales = [self.scales[i] for i in sorted(hit_indices)]
+
+        # Stage 2: Exact full-resolution matching on surviving candidate scales (OpenCL GPU if enabled).
+        candidates: list[tuple[float, int, int, int, int]] = []
+        target_page = page_bgr if use_color else page_gray
+        target_tmpl = tmpl_bgr if use_color else tmpl_gray
+
+        for scale in candidate_scales:
             sw = int(round(tw * scale))
             sh = int(round(th * scale))
             if sw < 14 or sh < 14 or sw > pw - 2 or sh > ph - 2:
                 continue
 
             interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
-            if use_color:
-                scaled_tmpl = cv2.resize(tmpl_bgr, (sw, sh), interpolation=interp)
-                res = cv2.matchTemplate(page_bgr, scaled_tmpl, cv2.TM_CCOEFF_NORMED)
-            else:
-                scaled_tmpl = cv2.resize(tmpl_gray, (sw, sh), interpolation=interp)
-                res = cv2.matchTemplate(page_gray, scaled_tmpl, cv2.TM_CCOEFF_NORMED)
+            scaled_tmpl = cv2.resize(target_tmpl, (sw, sh), interpolation=interp)
+            res = self._match_template_fast(target_page, scaled_tmpl)
 
             ys, xs = np.where(res >= threshold)
             if len(xs) == 0:

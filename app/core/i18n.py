@@ -887,6 +887,32 @@ PL_TRANSLATIONS: dict[str, str] = {
     "Queued #{pos}": "W kolejce #{pos}",
     "Scanning {pct}%": "Skanowanie {pct}%",
     "Starting...": "Uruchamianie...",
+    # --- Performance & Hardware Acceleration Settings ---
+    "Export & Performance": "Eksport i wydajność",
+    "Export && Performance": "Eksport i wydajność",
+    "Choose anonymized formats included in exported ZIP archives and tune processing speed and GPU acceleration.": (
+        "Wybierz dodatkowe zanonimizowane formaty w archiwach ZIP oraz dostosuj szybkość przetwarzania i akcelerację GPU."
+    ),
+    "Performance && Hardware Acceleration": "Wydajność i akceleracja sprzętowa",
+    "Parallel workers:": "Równoległe wątki:",
+    "Auto (Recommended — {n} workers)": "Automatycznie (Zalecane — {n} wątki)",
+    "1 worker (Quiet / Low CPU)": "1 wątek (Tryb cichy / niskie zużycie CPU)",
+    "{n} workers": "{n} wątki",
+    "OCR scan quality:": "Jakość skanowania OCR:",
+    "Balanced / High Accuracy (200 DPI)": "Zrównoważona / Wysoka dokładność (200 DPI)",
+    "Fast Scan (150 DPI)": "Szybkie skanowanie (150 DPI)",
+    "Use GPU acceleration when available (DirectML + OpenCL)": (
+        "Użyj akceleracji GPU, gdy jest dostępna (DirectML + OpenCL)"
+    ),
+    "Delegates OCR and logo matching to Intel, AMD, or NVIDIA GPUs with automatic CPU fallback": (
+        "Przekazuje OCR i dopasowywanie logo do karty graficznej Intel, AMD lub NVIDIA z automatycznym powrotem na CPU"
+    ),
+    "GPU acceleration detected (DirectML ready — falls back to CPU automatically if needed).": (
+        "Wykryto akcelerację GPU (DirectML gotowy — w razie potrzeby automatycznie przełączy się na CPU)."
+    ),
+    "Running in CPU mode (DirectML GPU not detected on this machine).": (
+        "Praca w trybie CPU (nie wykryto układu GPU DirectML na tym komputerze)."
+    ),
     (
         "<b>How to review a document:</b><br>"
         "• <b>Click</b> any highlight to select it and show its corner resize handles.<br>"

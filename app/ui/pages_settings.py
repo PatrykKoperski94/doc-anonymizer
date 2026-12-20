@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 
 from app.core.i18n import UiLanguage, get_language, set_language, tr
 from app.core.logo_matcher import file_to_logo_template, pil_image_to_logo_template
+from app.core.ocr_engine import compute_auto_worker_count, has_directml_support
 from app.core.models import (
     ActionType,
     LogoTemplate,
@@ -790,9 +791,9 @@ class ExportOptionsPage(QWidget):
 
         lay.addWidget(
             _make_page_header(
-                tr("Export Options"),
+                tr("Export && Performance"),
                 tr(
-                    "Choose which additional anonymized formats are bundled inside every exported ZIP archive alongside redacted PDFs."
+                    "Choose anonymized formats included in exported ZIP archives and tune processing speed and GPU acceleration."
                 ),
                 badge_text=tr("All Sessions"),
             )
@@ -822,6 +823,62 @@ class ExportOptionsPage(QWidget):
         bl.addWidget(self._chk_docx)
         bl.addWidget(note)
         lay.addWidget(box)
+
+        # Performance & Hardware Acceleration card
+        perf_box = QGroupBox(tr("Performance && Hardware Acceleration"))
+        pl = QVBoxLayout(perf_box)
+        pl.setSpacing(12)
+
+        w_row = QHBoxLayout()
+        w_row.setSpacing(10)
+        lbl_w = QLabel(tr("Parallel workers:"))
+        lbl_w.setFixedWidth(180)
+        self._cmb_workers = QComboBox()
+        self._cmb_workers.setMinimumWidth(260)
+        auto_n = compute_auto_worker_count()
+        self._cmb_workers.addItem(tr("Auto (Recommended — {n} workers)", n=auto_n), 0)
+        self._cmb_workers.addItem(tr("1 worker (Quiet / Low CPU)"), 1)
+        for n in (2, 3, 4, 6, 8):
+            self._cmb_workers.addItem(tr("{n} workers", n=n), n)
+        self._cmb_workers.currentIndexChanged.connect(self._emit_update)
+        w_row.addWidget(lbl_w)
+        w_row.addWidget(self._cmb_workers)
+        w_row.addStretch(1)
+        pl.addLayout(w_row)
+
+        dpi_row = QHBoxLayout()
+        dpi_row.setSpacing(10)
+        lbl_dpi = QLabel(tr("OCR scan quality:"))
+        lbl_dpi.setFixedWidth(180)
+        self._cmb_dpi = QComboBox()
+        self._cmb_dpi.setMinimumWidth(260)
+        self._cmb_dpi.addItem(tr("Balanced / High Accuracy (200 DPI)"), 200)
+        self._cmb_dpi.addItem(tr("Fast Scan (150 DPI)"), 150)
+        self._cmb_dpi.currentIndexChanged.connect(self._emit_update)
+        dpi_row.addWidget(lbl_dpi)
+        dpi_row.addWidget(self._cmb_dpi)
+        dpi_row.addStretch(1)
+        pl.addLayout(dpi_row)
+
+        self._chk_gpu = QCheckBox(tr("Use GPU acceleration when available (DirectML + OpenCL)"))
+        self._chk_gpu.setToolTip(
+            tr("Delegates OCR and logo matching to Intel, AMD, or NVIDIA GPUs with automatic CPU fallback")
+        )
+        self._chk_gpu.toggled.connect(self._emit_update)
+        pl.addWidget(self._chk_gpu)
+
+        dml_ok = has_directml_support()
+        gpu_status = (
+            tr("GPU acceleration detected (DirectML ready — falls back to CPU automatically if needed).")
+            if dml_ok
+            else tr("Running in CPU mode (DirectML GPU not detected on this machine).")
+        )
+        lbl_gpu_note = QLabel(gpu_status)
+        lbl_gpu_note.setObjectName("mutedLabel")
+        lbl_gpu_note.setWordWrap(True)
+        pl.addWidget(lbl_gpu_note)
+
+        lay.addWidget(perf_box)
         lay.addStretch(1)
 
     def sync_from_policy(self, policy: PolicyConfig) -> None:
@@ -834,9 +891,30 @@ class ExportOptionsPage(QWidget):
         self._chk_docx.setChecked(policy.export_docx_images)
         self._chk_docx.blockSignals(False)
 
+        self._cmb_workers.blockSignals(True)
+        w_idx = self._cmb_workers.findData(int(policy.processing_workers))
+        self._cmb_workers.setCurrentIndex(w_idx if w_idx >= 0 else 0)
+        self._cmb_workers.blockSignals(False)
+
+        self._cmb_dpi.blockSignals(True)
+        d_idx = self._cmb_dpi.findData(150 if int(policy.ocr_dpi) <= 160 else 200)
+        self._cmb_dpi.setCurrentIndex(d_idx if d_idx >= 0 else 0)
+        self._cmb_dpi.blockSignals(False)
+
+        self._chk_gpu.blockSignals(True)
+        self._chk_gpu.setChecked(bool(policy.use_gpu_acceleration))
+        self._chk_gpu.blockSignals(False)
+
     def _emit_update(self) -> None:
         self._policy.export_markdown = self._chk_md.isChecked()
         self._policy.export_docx_images = self._chk_docx.isChecked()
+        w_val = self._cmb_workers.currentData()
+        if w_val is not None:
+            self._policy.processing_workers = int(w_val)
+        dpi_val = self._cmb_dpi.currentData()
+        if dpi_val is not None:
+            self._policy.ocr_dpi = int(dpi_val)
+        self._policy.use_gpu_acceleration = self._chk_gpu.isChecked()
         save_policy(self._policy)
         self.policy_changed.emit(self._policy)
 

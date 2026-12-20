@@ -115,7 +115,7 @@ class GlobalSettingsDialog(QDialog):
             tr("Catch Phrases & Rules"),
             tr("Logos & Visual Rules"),
             tr("Learned Preferences"),
-            tr("Export Options"),
+            tr("Export & Performance"),
             tr("Test Your Rules"),
             tr("Analytics"),
             tr("Language"),

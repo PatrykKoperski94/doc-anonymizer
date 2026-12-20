@@ -29,7 +29,15 @@ class SemanticMatcher:
         self._example_cache: dict[tuple[str, ...], np.ndarray] = {}
         self._sentence_cache: dict[str, np.ndarray] = {}
         self._max_sentence_cache: int = 1024
+        self._use_gpu: bool = True
         self._lock = threading.Lock()
+
+    def configure(self, use_gpu: bool = True) -> None:
+        with self._lock:
+            if bool(use_gpu) == self._use_gpu:
+                return
+            self._use_gpu = bool(use_gpu)
+            self._model = None
 
     @property
     def is_model_available(self) -> bool:
@@ -48,10 +56,25 @@ class SemanticMatcher:
             )
         from fastembed import TextEmbedding
 
+        from app.core.ocr_engine import has_directml_support
+
+        if self._use_gpu and has_directml_support():
+            try:
+                self._model = TextEmbedding(
+                    model_name=self.model_name,
+                    cache_dir=str(self.cache_dir),
+                    local_files_only=True,
+                    providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+                )
+                return
+            except Exception:
+                pass
+
         self._model = TextEmbedding(
             model_name=self.model_name,
             cache_dir=str(self.cache_dir),
             local_files_only=True,
+            providers=["CPUExecutionProvider"],
         )
 
     def embed_texts(self, texts: list[str]) -> np.ndarray:

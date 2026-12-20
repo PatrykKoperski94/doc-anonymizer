@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import queue
 import re
 import threading
@@ -15,58 +16,134 @@ from PIL import Image
 from app.core.models import BoundingBox, WordSpan
 from app.core.paths import enforce_offline_env, get_models_dir
 
+_DML_AVAILABLE_CACHE: Optional[bool] = None
+
+
+def has_directml_support() -> bool:
+    """Return True if Windows DirectML GPU execution provider is available in onnxruntime."""
+    global _DML_AVAILABLE_CACHE
+    if _DML_AVAILABLE_CACHE is not None:
+        return _DML_AVAILABLE_CACHE
+    if platform.system() != "Windows":
+        _DML_AVAILABLE_CACHE = False
+        return False
+    try:
+        import onnxruntime as ort
+
+        _DML_AVAILABLE_CACHE = "DmlExecutionProvider" in ort.get_available_providers()
+    except Exception:
+        _DML_AVAILABLE_CACHE = False
+    return _DML_AVAILABLE_CACHE
+
+
+def compute_auto_worker_count() -> int:
+    """Return the empirically optimal default worker count for this laptop's CPU."""
+    cpus = max(1, int(os.cpu_count() or 4))
+    if cpus >= 12:
+        return 4
+    if cpus >= 8:
+        return 3
+    if cpus >= 4:
+        return 2
+    return 1
+
 
 def _compute_ocr_threading(max_workers_override: Optional[int] = None) -> tuple[int, int]:
-    """Choose a RAM-safe worker count and ONNX intra-op thread count tuned for CPU laptops.
-
-    Benchmark on 8 scanned pages:
-      - Default ONNX (-1 threads, sequential): 15.0s (severe thread oversubscription)
-      - 4 parallel workers x 4 intra-op threads: 6.3s (~2.4x faster, ~160 MB RAM cap)
-    """
+    """Choose a RAM-safe worker count and ONNX intra-op thread count tuned for CPU laptops."""
     cpus = max(1, int(os.cpu_count() or 4))
     if max_workers_override is not None and max_workers_override >= 1:
-        workers = min(4, int(max_workers_override))
-    elif cpus >= 12:
-        workers = 4
-    elif cpus >= 8:
-        workers = 3
-    elif cpus >= 4:
-        workers = 2
+        workers = min(8, int(max_workers_override))
     else:
-        workers = 1
-    intra = max(1, min(4, cpus // workers))
+        workers = compute_auto_worker_count()
+    intra = max(1, min(4, cpus // max(1, workers)))
     return workers, intra
 
 
+class _OcrSlot:
+    """One reusable RapidOCR engine instance inside the priority worker pool."""
+
+    __slots__ = ("priority", "slot_id", "is_gpu", "engine")
+
+    def __init__(self, priority: int, slot_id: int, is_gpu: bool, engine) -> None:
+        self.priority = priority
+        self.slot_id = slot_id
+        self.is_gpu = is_gpu
+        self.engine = engine
+
+    def __lt__(self, other: "_OcrSlot") -> bool:
+        return (self.priority, self.slot_id) < (other.priority, other.slot_id)
+
+
 class OcrEngine:
-    """Thread-safe, parallelized offline OCR engine backed by a bounded RapidOCR ONNX pool."""
+    """Thread-safe, parallelized offline OCR engine with hybrid DirectML GPU + CPU worker pool.
+
+    When GPU acceleration is enabled and DirectML is available (Intel Iris Xe/Arc, AMD Radeon,
+    or NVIDIA on Windows 10/11), slot 0 runs on the DirectML GPU (priority #0, always grabbed
+    first) while remaining slots run on tuned CPU threads in parallel. Only ONE DirectML session
+    is ever created so DX12 command queues never collide; if any GPU driver raises an error,
+    the engine silently disables DirectML and retries seamlessly on CPU.
+    """
 
     def __init__(
         self,
         models_dir: Optional[Path] = None,
         max_workers: Optional[int] = None,
+        use_gpu: bool = True,
     ) -> None:
         enforce_offline_env()
         self._models_dir = models_dir or (get_models_dir() / "ocr")
-        self._max_workers, self._intra_threads = _compute_ocr_threading(max_workers)
-        self._pool: queue.Queue = queue.Queue()
+        self._requested_workers: int = int(max_workers or 0)
+        self._use_gpu: bool = bool(use_gpu)
+        self._dml_failed: bool = False
+        self._max_workers, self._intra_threads = _compute_ocr_threading(
+            max_workers if (max_workers and max_workers > 0) else None
+        )
+        self._pool: queue.PriorityQueue[_OcrSlot] = queue.PriorityQueue()
         self._created_count: int = 0
+        self._gpu_slot_created: bool = False
         self._pool_lock = threading.Lock()
+        self._generation: int = 0
 
     @property
     def max_workers(self) -> int:
         return self._max_workers
 
     @property
+    def use_gpu(self) -> bool:
+        return self._use_gpu and not self._dml_failed and has_directml_support()
+
+    @property
     def is_loaded(self) -> bool:
         return self._created_count > 0
 
-    def _create_instance(self):
+    def configure(self, max_workers: int = 0, use_gpu: bool = True) -> None:
+        """Apply updated user settings (worker count / GPU toggle) cleanly between scans."""
+        req_w = max(0, min(8, int(max_workers)))
+        req_gpu = bool(use_gpu)
+        with self._pool_lock:
+            if req_w == self._requested_workers and req_gpu == self._use_gpu:
+                return
+            self._requested_workers = req_w
+            self._use_gpu = req_gpu
+            if req_gpu:
+                self._dml_failed = False
+            self._max_workers, self._intra_threads = _compute_ocr_threading(req_w if req_w > 0 else None)
+            # Drain idle pool so fresh instances reflect new worker/GPU configuration.
+            self._generation += 1
+            self._pool = queue.PriorityQueue()
+            self._created_count = 0
+            self._gpu_slot_created = False
+
+    def _create_instance(self, use_dml: bool):
         from rapidocr_onnxruntime import RapidOCR
 
         kwargs: dict[str, object] = {
             "intra_op_num_threads": self._intra_threads,
             "inter_op_num_threads": 1,
+            "use_cls": False,
+            "det_use_dml": bool(use_dml),
+            "rec_use_dml": bool(use_dml),
+            "cls_use_dml": False,
         }
         det_path = self._models_dir / "ch_PP-OCRv4_det_infer.onnx"
         cls_path = self._models_dir / "ch_ppocr_mobile_v2.0_cls_infer.onnx"
@@ -83,37 +160,67 @@ class OcrEngine:
 
         return RapidOCR(**kwargs)
 
-    def _acquire_engine(self):
+    def _acquire_slot(self) -> tuple[_OcrSlot, int]:
+        with self._pool_lock:
+            gen = self._generation
+            pool = self._pool
         try:
-            return self._pool.get_nowait()
+            return pool.get_nowait(), gen
         except queue.Empty:
             pass
 
         should_create = False
+        want_gpu = False
+        slot_id = 0
         with self._pool_lock:
+            gen = self._generation
+            pool = self._pool
             if self._created_count < self._max_workers:
+                slot_id = self._created_count
                 self._created_count += 1
                 should_create = True
+                if self._use_gpu and not self._dml_failed and not self._gpu_slot_created and has_directml_support():
+                    self._gpu_slot_created = True
+                    want_gpu = True
 
         if should_create:
             try:
-                return self._create_instance()
+                if want_gpu:
+                    try:
+                        eng = self._create_instance(use_dml=True)
+                        return _OcrSlot(priority=0, slot_id=slot_id, is_gpu=True, engine=eng), gen
+                    except Exception:
+                        with self._pool_lock:
+                            self._dml_failed = True
+                            self._gpu_slot_created = False
+                        eng = self._create_instance(use_dml=False)
+                        return _OcrSlot(priority=1, slot_id=slot_id, is_gpu=False, engine=eng), gen
+                eng = self._create_instance(use_dml=False)
+                return _OcrSlot(priority=1, slot_id=slot_id, is_gpu=False, engine=eng), gen
             except Exception:
                 with self._pool_lock:
-                    self._created_count = max(0, self._created_count - 1)
+                    if self._generation == gen:
+                        self._created_count = max(0, self._created_count - 1)
                 raise
 
-        # Pool is at capacity — wait for another worker to finish its page.
-        return self._pool.get()
+        # Pool is at capacity — wait for the highest-priority idle worker (GPU returned with prio 0).
+        return pool.get(), gen
 
-    def _release_engine(self, engine) -> None:
-        self._pool.put(engine)
+    def _release_slot(self, slot: _OcrSlot, gen: int) -> None:
+        with self._pool_lock:
+            if self._generation != gen:
+                return
+            self._pool.put(slot)
 
     def _ensure_loaded(self) -> None:
         if self._created_count > 0:
             return
-        eng = self._acquire_engine()
-        self._release_engine(eng)
+        slot, gen = self._acquire_slot()
+        self._release_slot(slot, gen)
+
+    def prewarm(self) -> None:
+        """Warm up the primary OCR slot silently (used during app startup pre-warming)."""
+        self._ensure_loaded()
 
     @property
     def using_latin_model(self) -> bool:
@@ -138,11 +245,23 @@ class OcrEngine:
         scale_x = page_width_pts / float(img_w) if img_w > 0 else 1.0
         scale_y = page_height_pts / float(img_h) if img_h > 0 else 1.0
 
-        engine = self._acquire_engine()
+        slot, gen = self._acquire_slot()
         try:
-            result, _ = engine(img_arr)
+            try:
+                result, _ = slot.engine(img_arr)
+            except Exception:
+                if not slot.is_gpu:
+                    raise
+                # DirectML driver issue at runtime: retire GPU slot & transparently retry on CPU!
+                with self._pool_lock:
+                    self._dml_failed = True
+                    self._gpu_slot_created = False
+                cpu_eng = self._create_instance(use_dml=False)
+                slot = _OcrSlot(priority=1, slot_id=slot.slot_id, is_gpu=False, engine=cpu_eng)
+                result, _ = slot.engine(img_arr)
         finally:
-            self._release_engine(engine)
+            self._release_slot(slot, gen)
+
         if not result:
             return "", [], 1.0
 

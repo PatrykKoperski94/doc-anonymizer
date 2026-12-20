@@ -5,9 +5,12 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
+
+import numpy as np
 
 from app.core.exporter_text import anonymize_text_with_tokens, export_anonymized_markdown
 from app.core.feedback_store import FeedbackLearner
@@ -149,6 +152,28 @@ class AnonymizerPipeline:
             semantic_matcher=self.semantic_matcher,
         )
 
+    def configure_from_policy(self, policy: PolicyConfig) -> None:
+        """Apply user worker-count & GPU acceleration settings to OCR, logos, and embeddings."""
+        self.ocr_engine.configure(
+            max_workers=policy.processing_workers,
+            use_gpu=policy.use_gpu_acceleration,
+        )
+        self.logo_matcher.configure(use_gpu=policy.use_gpu_acceleration)
+        self.semantic_matcher.configure(use_gpu=policy.use_gpu_acceleration)
+
+    def prewarm_models(self, policy: Optional[PolicyConfig] = None) -> None:
+        """Silently warm up offline OCR & EN/PL NER models in a background thread after app launch."""
+        if policy is not None:
+            self.configure_from_policy(policy)
+        try:
+            self.pii_detector.prewarm()
+        except Exception:
+            pass
+        try:
+            self.ocr_engine.prewarm()
+        except Exception:
+            pass
+
     def _detect_page_matches(self, page: PageContent, policy: PolicyConfig) -> list[DetectionMatch]:
         pii = self.pii_detector.analyze_page(page, policy=policy)
         rules = self.sentence_rules.evaluate_page(page, policy=policy)
@@ -191,6 +216,7 @@ class AnonymizerPipeline:
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> DocumentAnalysis:
         """Ingest, OCR (if scanned, parallelized), and detect all PII + rules + logos + learned RL matches."""
+        self.configure_from_policy(policy)
         doc = open_as_pdf_document(input_path)
         total_pages = max(1, doc.page_count)
         logo_matches: list[DetectionMatch] = []
@@ -245,6 +271,7 @@ class AnonymizerPipeline:
 
         Preserves all user-drawn manual boxes so editing rules inside a session is instant.
         """
+        self.configure_from_policy(policy)
         manual_boxes = [m for m in analysis.matches if m.manual]
         fresh_matches: list[DetectionMatch] = []
         n_pages = max(1, len(analysis.pages))
@@ -334,11 +361,12 @@ class AnonymizerPipeline:
         policy: PolicyConfig,
         on_progress: Optional[Callable[[int, int, int, str], None]] = None,
     ) -> int:
-        """Rotate one or more pages clockwise, re-extract/re-OCR each, and re-detect PII.
+        """Rotate one or more pages clockwise, re-extract/re-OCR in parallel, and re-detect PII.
 
         Calls on_progress(completed_steps, total_steps, page_index, stage) where stage is
         "ocr" | "detect" | "done". Returns total new matches detected on rotated pages.
         """
+        self.configure_from_policy(policy)
         valid_indices = sorted({i for i in page_indices if 0 <= i < len(analysis.pages)})
         if not valid_indices:
             return 0
@@ -351,32 +379,133 @@ class AnonymizerPipeline:
 
         doc = open_as_pdf_document(analysis.input_path)
         try:
-            for p_idx in valid_indices:
-                old_page = analysis.pages[p_idx]
-                new_rot = (int(getattr(old_page, "rotation", 0)) + int(delta_deg)) % 360
-                if on_progress is not None:
-                    on_progress(completed, total_steps, p_idx, "ocr")
-                updated_page = extract_single_page(
-                    doc,
-                    page_idx=p_idx,
-                    ocr_engine=self.ocr_engine,
-                    ocr_dpi=policy.ocr_dpi,
-                    force_ocr=old_page.is_scanned,
-                    extra_rotation=new_rot,
-                )
-                updated_pages[p_idx] = updated_page
-                completed += 1
+            workers = max(1, int(self.ocr_engine.max_workers))
+            if len(valid_indices) == 1 or workers == 1:
+                for p_idx in valid_indices:
+                    old_page = analysis.pages[p_idx]
+                    new_rot = (int(getattr(old_page, "rotation", 0)) + int(delta_deg)) % 360
+                    if on_progress is not None:
+                        on_progress(completed, total_steps, p_idx, "ocr")
+                    updated_page = extract_single_page(
+                        doc,
+                        page_idx=p_idx,
+                        ocr_engine=self.ocr_engine,
+                        ocr_dpi=policy.ocr_dpi,
+                        force_ocr=old_page.is_scanned,
+                        extra_rotation=new_rot,
+                    )
+                    updated_pages[p_idx] = updated_page
+                    completed += 1
 
-                if on_progress is not None:
-                    on_progress(completed, total_steps, p_idx, "detect")
-                fresh_matches.extend(self._detect_page_matches(updated_page, policy=policy))
+                    if on_progress is not None:
+                        on_progress(completed, total_steps, p_idx, "detect")
+                    fresh_matches.extend(self._detect_page_matches(updated_page, policy=policy))
+                    if policy.logo_templates:
+                        fresh_matches.extend(
+                            self.logo_matcher.find_matches_on_page(doc, updated_page, policy.logo_templates)
+                        )
+                    completed += 1
+                    if on_progress is not None:
+                        on_progress(completed, total_steps, p_idx, "done")
+            else:
+                from app.core.sentence_splitter import split_sentences
+
+                # Pass 1: Extract digital pages directly & rasterize scanned pages in chunks on doc handle,
+                # then OCR scanned pages in parallel across the hybrid GPU+CPU pool!
+                pending_ocr: list[tuple[int, int, float, float, np.ndarray]] = []
+                chunk_size = max(4, workers * 3)
+
+                def _ocr_rotated(task: tuple[int, int, float, float, np.ndarray]) -> PageContent:
+                    p_idx, new_rot, w_pts, h_pts, rgb_arr = task
+                    text, words, mean_conf = self.ocr_engine.recognize_image(
+                        rgb_arr,
+                        page_width_pts=w_pts,
+                        page_height_pts=h_pts,
+                    )
+                    sentences = split_sentences(text, page_index=p_idx, words=words)
+                    return PageContent(
+                        page_index=p_idx,
+                        width=w_pts,
+                        height=h_pts,
+                        text=text,
+                        is_scanned=True,
+                        ocr_confidence=mean_conf,
+                        rotation=new_rot,
+                        words=words,
+                        sentences=sentences,
+                    )
+
+                def _flush_rotated_ocr() -> None:
+                    nonlocal completed
+                    if not pending_ocr:
+                        return
+                    chunk = list(pending_ocr)
+                    pending_ocr.clear()
+                    with ThreadPoolExecutor(max_workers=min(workers, len(chunk))) as pool:
+                        futs = {pool.submit(_ocr_rotated, t): t[0] for t in chunk}
+                        for fut in as_completed(futs):
+                            upage = fut.result()
+                            updated_pages[upage.page_index] = upage
+                            completed += 1
+                            if on_progress is not None:
+                                on_progress(completed, total_steps, upage.page_index, "ocr")
+
+                for p_idx in valid_indices:
+                    old_page = analysis.pages[p_idx]
+                    new_rot = (int(getattr(old_page, "rotation", 0)) + int(delta_deg)) % 360
+                    if not old_page.is_scanned:
+                        updated_pages[p_idx] = extract_single_page(
+                            doc,
+                            page_idx=p_idx,
+                            ocr_engine=self.ocr_engine,
+                            ocr_dpi=policy.ocr_dpi,
+                            force_ocr=False,
+                            extra_rotation=new_rot,
+                        )
+                        completed += 1
+                        if on_progress is not None:
+                            on_progress(completed, total_steps, p_idx, "ocr")
+                    else:
+                        pdf_page = doc[p_idx]
+                        orig_rot = int(pdf_page.rotation)
+                        if new_rot:
+                            pdf_page.set_rotation((orig_rot + new_rot) % 360)
+                        try:
+                            rect = pdf_page.rect
+                            w_pts, h_pts = float(rect.width), float(rect.height)
+                            pix = pdf_page.get_pixmap(dpi=policy.ocr_dpi, alpha=False)
+                            rgb_arr = (
+                                np.frombuffer(pix.samples, dtype=np.uint8)
+                                .reshape(pix.height, pix.width, 3)
+                                .copy()
+                            )
+                        finally:
+                            if new_rot:
+                                pdf_page.set_rotation(orig_rot)
+                        pending_ocr.append((p_idx, new_rot, w_pts, h_pts, rgb_arr))
+                        if len(pending_ocr) >= chunk_size:
+                            _flush_rotated_ocr()
+
+                _flush_rotated_ocr()
+
+                # Pass 2: Re-detect PII + logos on all updated pages
+                for p_idx in valid_indices:
+                    upage = updated_pages[p_idx]
+                    if on_progress is not None:
+                        on_progress(completed, total_steps, p_idx, "detect")
+                    fresh_matches.extend(self._detect_page_matches(upage, policy=policy))
+                    completed += 1
+                    if on_progress is not None:
+                        on_progress(completed, total_steps, p_idx, "done")
+
                 if policy.logo_templates:
                     fresh_matches.extend(
-                        self.logo_matcher.find_matches_on_page(doc, updated_page, policy.logo_templates)
+                        self.logo_matcher.find_matches_in_doc(
+                            doc,
+                            [updated_pages[i] for i in valid_indices],
+                            policy.logo_templates,
+                        )
                     )
-                completed += 1
-                if on_progress is not None:
-                    on_progress(completed, total_steps, p_idx, "done")
         finally:
             doc.close()
 

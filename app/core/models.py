@@ -151,6 +151,8 @@ class PolicyConfig(BaseModel):
     pii_confidence_threshold: float = Field(default=0.45, ge=0.05, le=0.99)
     ocr_low_confidence_threshold: float = Field(default=0.60, ge=0.1, le=0.99)
     ocr_dpi: int = Field(default=200, ge=100, le=400)
+    processing_workers: int = Field(default=0, ge=0, le=16)  # 0 = Auto-detect optimal worker count
+    use_gpu_acceleration: bool = True  # DirectML GPU (Intel/AMD/NVIDIA) + OpenCL logos, auto CPU fallback
     export_markdown: bool = True
     export_docx_images: bool = True
     semantic_enabled: bool = True

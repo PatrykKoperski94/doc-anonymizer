@@ -137,3 +137,33 @@ def test_multi_session_queue_processes_sequentially_in_background(tmp_path, monk
     finally:
         win.close()
         app.processEvents()
+
+
+def test_worker_configuration_gpu_toggle_and_parallel_rotate_all(tmp_path) -> None:
+    """Policy worker count / GPU toggle configures engines live and Rotate All runs in parallel."""
+    pdf_path = _make_multipage_scanned_pdf(tmp_path / "rotate_3p.pdf", page_count=3)
+    pipeline = AnonymizerPipeline(feedback_store_path=tmp_path / "rl.json")
+
+    # CPU-only 2-worker override
+    pol_cpu = PolicyConfig(processing_workers=2, use_gpu_acceleration=False, ocr_dpi=150)
+    pipeline.configure_from_policy(pol_cpu)
+    assert pipeline.ocr_engine.max_workers == 2
+    assert not pipeline.ocr_engine.use_gpu
+
+    analysis = pipeline.analyze_document(pdf_path, policy=pol_cpu)
+    assert len(analysis.pages) == 3
+
+    # Re-enable GPU + parallel Rotate All across all 3 scanned pages
+    pol_gpu = PolicyConfig(processing_workers=3, use_gpu_acceleration=True, ocr_dpi=150)
+    rot_events: list[tuple[int, int, int, str]] = []
+    pipeline.rotate_and_reanalyze_pages(
+        analysis=analysis,
+        page_indices=[0, 1, 2],
+        delta_deg=90,
+        policy=pol_gpu,
+        on_progress=lambda done, tot, p_idx, st: rot_events.append((done, tot, p_idx, st)),
+    )
+    assert pipeline.ocr_engine.max_workers == 3
+    assert all(p.rotation == 90 for p in analysis.pages)
+    assert len(rot_events) >= 6
+
