@@ -15,6 +15,7 @@ from app.core.models import (
     ActionType,
     DetectionMatch,
     FileProcessResult,
+    LogoTemplate,
     PageContent,
     PolicyConfig,
     RuleMatchMode,
@@ -49,6 +50,7 @@ class SessionData(BaseModel):
 
     # Session-scoped rules (apply ONLY to documents inside this session)
     local_rules: list[SentenceRule] = Field(default_factory=list)
+    local_logo_templates: list[LogoTemplate] = Field(default_factory=list)
     local_allowlist: list[str] = Field(default_factory=list)
     local_suppress_terms: list[str] = Field(default_factory=list)
 
@@ -78,7 +80,41 @@ def build_effective_policy(global_policy: PolicyConfig, session: SessionData) ->
         scoped_rules.append(rcopy)
 
     merged.sentence_rules = [*merged.sentence_rules, *scoped_rules]
+
+    scoped_logos: list[LogoTemplate] = []
+    for lt in session.local_logo_templates:
+        lcopy = lt.model_copy(deep=True)
+        if not lcopy.name.startswith("[Session] "):
+            lcopy.name = f"[Session] {lcopy.name}"
+        scoped_logos.append(lcopy)
+    merged.logo_templates = [*merged.logo_templates, *scoped_logos]
     return merged
+
+
+def promote_logo_to_global(
+    session: SessionData,
+    logo_id: str,
+    global_policy: PolicyConfig,
+    remove_from_session: bool = False,
+) -> Optional[LogoTemplate]:
+    """Promote a session-scoped logo template into the Global Policy Registry."""
+    target = next((t for t in session.local_logo_templates if t.id == logo_id), None)
+    if target is None:
+        return None
+    promoted = target.model_copy(deep=True)
+    promoted.id = f"logo-{uuid.uuid4().hex[:8]}"
+    promoted.name = promoted.name.removeprefix("[Session] ").strip()
+    existing_idx = next(
+        (i for i, t in enumerate(global_policy.logo_templates) if t.name.lower() == promoted.name.lower()),
+        None,
+    )
+    if existing_idx is not None:
+        global_policy.logo_templates[existing_idx] = promoted
+    else:
+        global_policy.logo_templates.append(promoted)
+    if remove_from_session:
+        session.local_logo_templates = [t for t in session.local_logo_templates if t.id != logo_id]
+    return promoted
 
 
 def promote_rule_to_global(

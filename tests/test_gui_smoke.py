@@ -64,8 +64,8 @@ def test_main_window_initializes_offline(tmp_path, monkeypatch) -> None:
             parent=win,
         )
         assert bool(gear_dlg.windowFlags() & Qt.WindowType.WindowMaximizeButtonHint)
-        assert gear_dlg._nav.count() == 7
-        gear_dlg._nav.setCurrentRow(5)
+        assert gear_dlg._nav.count() == 8
+        gear_dlg._nav.setCurrentRow(6)
         from app.ui.analytics_page import AdvancedAnalyticsDialog
 
         adv = AdvancedAnalyticsDialog(store=win._analytics, get_sessions_fn=lambda: win._sessions, parent=gear_dlg)

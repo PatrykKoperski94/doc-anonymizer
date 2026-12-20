@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 from typing import Optional
 
+from PIL import Image
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -15,6 +20,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QMessageBox,
     QPlainTextEdit,
@@ -28,8 +34,10 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.i18n import UiLanguage, get_language, set_language, tr
+from app.core.logo_matcher import file_to_logo_template, pil_image_to_logo_template
 from app.core.models import (
     ActionType,
+    LogoTemplate,
     PolicyConfig,
     RuleMatchMode,
     SentenceRule,
@@ -893,3 +901,238 @@ class LanguageSettingsPage(QWidget):
             return
         set_language(lang)
         self.language_changed.emit(lang)
+
+
+def qpixmap_from_logo_b64(b64: str, max_w: int = 76, max_h: int = 48) -> QPixmap:
+    """Decode a LogoTemplate base64 PNG into a crisp scaled QPixmap for thumbnail preview."""
+    pm = QPixmap()
+    try:
+        raw = base64.b64decode(b64)
+        pm.loadFromData(raw, "PNG")
+        if not pm.isNull():
+            return pm.scaled(
+                max_w,
+                max_h,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+    except Exception:
+        pass
+    return pm
+
+
+def pil_image_from_qimage(qimg: QImage) -> Image.Image:
+    """Convert a Qt QImage (e.g. from clipboard screenshot) into a PIL RGB Image."""
+    rgb = qimg.convertToFormat(QImage.Format.Format_RGB888)
+    w, h = rgb.width(), rgb.height()
+    bpl = rgb.bytesPerLine()
+    buf = bytes(rgb.constBits())
+    return Image.frombytes("RGB", (w, h), buf, "raw", "RGB", bpl, 1).copy()
+
+
+class LogoRulesPage(QWidget):
+    """Global Logos & Visual Screenshot Rules manager (upload file or paste clipboard screenshot)."""
+
+    policy_changed = Signal(PolicyConfig)
+
+    def __init__(self, policy: PolicyConfig, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._policy = policy
+        self._build_ui()
+        self.sync_from_policy(policy)
+
+    def _build_ui(self) -> None:
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 14)
+        lay.setSpacing(12)
+
+        lay.addWidget(
+            _make_page_header(
+                tr("Logos && Visual Rules"),
+                tr(
+                    "Upload or paste screenshots of company logos, stamps, or letterheads to hide matching visuals automatically across all sessions."
+                ),
+                badge_text=tr("All Sessions"),
+            )
+        )
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        btn_upload = QPushButton(tr("+ Upload Screenshot..."))
+        btn_upload.setObjectName("primaryBtn")
+        btn_upload.clicked.connect(self._upload_logo_file)
+
+        btn_paste = QPushButton(tr("📋 Paste Screenshot"))
+        btn_paste.setToolTip(tr("Paste a screenshot from clipboard (e.g. captured with Win+Shift+S)"))
+        btn_paste.clicked.connect(self._paste_logo_from_clipboard)
+
+        bar.addWidget(btn_upload)
+        bar.addWidget(btn_paste)
+        bar.addStretch(1)
+        lay.addLayout(bar)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self._cards_host = QWidget()
+        self._cards_lay = QVBoxLayout(self._cards_host)
+        self._cards_lay.setContentsMargins(0, 0, 6, 0)
+        self._cards_lay.setSpacing(10)
+        scroll.setWidget(self._cards_host)
+        lay.addWidget(scroll, 1)
+
+    def sync_from_policy(self, policy: PolicyConfig) -> None:
+        self._policy = policy
+        self._rebuild_cards()
+
+    def _rebuild_cards(self) -> None:
+        while self._cards_lay.count():
+            item = self._cards_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        if not self._policy.logo_templates:
+            empty = QLabel(
+                tr(
+                    "No logo or screenshot rules yet. Click '+ Upload Screenshot...' or copy a snip with Win+Shift+S and click 'Paste Screenshot'."
+                )
+            )
+            empty.setObjectName("mutedLabel")
+            empty.setWordWrap(True)
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setContentsMargins(20, 32, 20, 32)
+            self._cards_lay.addWidget(empty)
+            self._cards_lay.addStretch(1)
+            return
+
+        for idx, tmpl in enumerate(self._policy.logo_templates):
+            self._cards_lay.addWidget(self._build_logo_card(idx, tmpl))
+        self._cards_lay.addStretch(1)
+
+    def _build_logo_card(self, idx: int, tmpl: LogoTemplate) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        row = QHBoxLayout(card)
+        row.setContentsMargins(12, 10, 12, 10)
+        row.setSpacing(12)
+
+        chk = QCheckBox("")
+        chk.setChecked(tmpl.enabled)
+        chk.setToolTip(tr("Enable or disable this logo rule"))
+        chk.toggled.connect(lambda checked, i=idx: self._toggle_logo(i, checked))
+        row.addWidget(chk)
+
+        # White-backed thumbnail preview so dark logos remain crisp in Dark Mode
+        thumb_lbl = QLabel()
+        thumb_lbl.setFixedSize(82, 54)
+        thumb_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        thumb_lbl.setStyleSheet(
+            "background-color: #f8fafc; border: 1px solid #334155; border-radius: 6px; padding: 3px;"
+        )
+        pm = qpixmap_from_logo_b64(tmpl.image_b64, 74, 46)
+        if not pm.isNull():
+            thumb_lbl.setPixmap(pm)
+        row.addWidget(thumb_lbl)
+
+        info_col = QVBoxLayout()
+        info_col.setSpacing(3)
+        lbl_name = QLabel(tmpl.name)
+        lbl_name.setStyleSheet("font-weight: 600; font-size: 13px;")
+        lbl_meta = QLabel(f"{tmpl.width_px} × {tmpl.height_px} px")
+        lbl_meta.setObjectName("mutedLabel")
+        info_col.addWidget(lbl_name)
+        info_col.addWidget(lbl_meta)
+        row.addLayout(info_col, 1)
+
+        cmb_strict = QComboBox()
+        for label, val in (
+            (tr("Strict (85%)"), 0.85),
+            (tr("Balanced (78%)"), 0.78),
+            (tr("Flexible (68%)"), 0.68),
+        ):
+            cmb_strict.addItem(label, val)
+        closest = min(range(cmb_strict.count()), key=lambda k: abs(float(cmb_strict.itemData(k)) - tmpl.threshold))
+        cmb_strict.setCurrentIndex(closest)
+        cmb_strict.setToolTip(tr("How closely a region must resemble this screenshot to be hidden"))
+        cmb_strict.currentIndexChanged.connect(
+            lambda _=0, i=idx, c=cmb_strict: self._change_threshold(i, float(c.currentData() or 0.78))
+        )
+        row.addWidget(cmb_strict)
+
+        btn_del = QPushButton(tr("Remove"))
+        btn_del.setObjectName("dangerBtn")
+        btn_del.clicked.connect(lambda _=False, i=idx: self._delete_logo(i))
+        row.addWidget(btn_del)
+        return card
+
+    def _upload_logo_file(self) -> None:
+        path_str, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("Select Logo or Screenshot Image"),
+            "",
+            tr("Images (*.png *.jpg *.jpeg *.bmp *.webp)"),
+        )
+        if not path_str:
+            return
+        p = Path(path_str)
+        name, ok = QInputDialog.getText(
+            self,
+            tr("Name This Logo Rule"),
+            tr("Give this logo or stamp a short name:"),
+            text=p.stem,
+        )
+        if not ok:
+            return
+        try:
+            tmpl = file_to_logo_template(p, name=name.strip() or p.stem)
+        except Exception as exc:
+            QMessageBox.warning(self, tr("Invalid Image"), tr("Could not read image:\n{exc}", exc=exc))
+            return
+        self._policy.logo_templates.append(tmpl)
+        save_policy(self._policy)
+        self._rebuild_cards()
+        self.policy_changed.emit(self._policy)
+
+    def _paste_logo_from_clipboard(self) -> None:
+        qimg = QApplication.clipboard().image()
+        if qimg.isNull():
+            QMessageBox.information(
+                self,
+                tr("No Screenshot in Clipboard"),
+                tr("Copy a screenshot first (for example using Win+Shift+S), then click 'Paste Screenshot'."),
+            )
+            return
+        default_name = f"Logo {len(self._policy.logo_templates) + 1}"
+        name, ok = QInputDialog.getText(
+            self,
+            tr("Name This Logo Rule"),
+            tr("Give this logo or stamp a short name:"),
+            text=default_name,
+        )
+        if not ok:
+            return
+        pil_img = pil_image_from_qimage(qimg)
+        tmpl = pil_image_to_logo_template(pil_img, name=name.strip() or default_name)
+        self._policy.logo_templates.append(tmpl)
+        save_policy(self._policy)
+        self._rebuild_cards()
+        self.policy_changed.emit(self._policy)
+
+    def _toggle_logo(self, idx: int, enabled: bool) -> None:
+        if 0 <= idx < len(self._policy.logo_templates):
+            self._policy.logo_templates[idx].enabled = enabled
+            save_policy(self._policy)
+            self.policy_changed.emit(self._policy)
+
+    def _change_threshold(self, idx: int, threshold: float) -> None:
+        if 0 <= idx < len(self._policy.logo_templates):
+            self._policy.logo_templates[idx].threshold = threshold
+            save_policy(self._policy)
+            self.policy_changed.emit(self._policy)
+
+    def _delete_logo(self, idx: int) -> None:
+        if 0 <= idx < len(self._policy.logo_templates):
+            self._policy.logo_templates.pop(idx)
+            save_policy(self._policy)
+            self._rebuild_cards()
+            self.policy_changed.emit(self._policy)

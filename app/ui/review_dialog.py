@@ -61,6 +61,7 @@ from app.core.exporter_bundle import export_session_to_zip
 from app.core.feedback_store import InferredPattern, infer_generalized_pattern
 from app.core.i18n import tr
 from app.core.ingestion import open_as_pdf_document
+from app.core.logo_matcher import crop_pdf_box_to_logo_template
 from app.core.models import (
     ActionType,
     BoundingBox,
@@ -76,6 +77,7 @@ from app.core.pipeline import (
     DocumentAnalysis,
     extract_text_under_box,
 )
+from app.core.policy_store import save_policy
 from app.core.sentence_splitter import collect_bboxes_for_span
 from app.core.session_store import SessionData, add_local_phrase_rule
 from app.ui.theme import enable_dialog_maximize, style_clean_table
@@ -289,8 +291,14 @@ class AddRedactionDialog(QDialog):
             self._rad_only_here.setChecked(True)
 
         for rb in (self._rad_only_here, self._rad_this_session, self._rad_all_sessions):
-            rb.setEnabled(bool(extracted_text))
+            rb.setEnabled(True)
             lay.addWidget(rb)
+
+        # Optional logo rule name (shown when matching a visual logo/stamp across session/all sessions)
+        self._txt_logo_name = QLineEdit("")
+        self._txt_logo_name.setPlaceholderText(tr("Logo / stamp name (e.g. Company Logo)"))
+        self._txt_logo_name.setVisible(False)
+        lay.addWidget(self._txt_logo_name)
 
         # 4. Single contextual smart option (only shown when genuinely relevant!)
         self._chk_learn_pattern = QCheckBox("")
@@ -313,6 +321,9 @@ class AddRedactionDialog(QDialog):
         self._rad_sentence.toggled.connect(self._on_sentence_toggled)
         self._rad_visual.toggled.connect(self._on_visual_toggled)
         self._rad_only_here.toggled.connect(self._on_only_here_toggled)
+        self._rad_this_session.toggled.connect(lambda _: self._sync_logo_name_visibility())
+        self._rad_all_sessions.toggled.connect(lambda _: self._sync_logo_name_visibility())
+        self._sync_logo_name_visibility()
 
         lay.addStretch(1)
         btns = QHBoxLayout()
@@ -333,22 +344,34 @@ class AddRedactionDialog(QDialog):
             self._chk_learn_semantic.setChecked(True)
             self._chk_learn_pattern.setChecked(False)
 
+    def _sync_logo_name_visibility(self) -> None:
+        show_logo_name = self._rad_visual.isChecked() and not self._rad_only_here.isChecked()
+        self._txt_logo_name.setVisible(show_logo_name)
+
     def _on_only_here_toggled(self, only_here: bool) -> None:
-        self._chk_learn_pattern.setEnabled(not only_here and self._inferred_pattern is not None)
+        self._chk_learn_pattern.setEnabled(
+            not only_here and not self._rad_visual.isChecked() and self._inferred_pattern is not None
+        )
         self._chk_learn_semantic.setEnabled(not only_here and not self._rad_visual.isChecked())
         if only_here:
             self._chk_learn_pattern.setChecked(False)
             self._chk_learn_semantic.setChecked(False)
+        self._sync_logo_name_visibility()
 
     def _on_visual_toggled(self, visual: bool) -> None:
-        for rb in (self._rad_only_here, self._rad_this_session, self._rad_all_sessions):
-            rb.setEnabled(not visual)
-        self._chk_learn_semantic.setEnabled(not visual)
-        self._chk_learn_pattern.setEnabled(not visual)
+        # Visual logo/stamp boxes CAN apply to "Everywhere in this session" or "Always" via visual template matching!
+        self._chk_learn_semantic.setEnabled(not visual and not self._rad_only_here.isChecked())
+        self._chk_learn_pattern.setEnabled(
+            not visual and not self._rad_only_here.isChecked() and self._inferred_pattern is not None
+        )
         if visual:
-            self._rad_only_here.setChecked(True)
             self._chk_learn_semantic.setChecked(False)
             self._chk_learn_pattern.setChecked(False)
+        self._sync_logo_name_visibility()
+
+    @property
+    def logo_name(self) -> str:
+        return self._txt_logo_name.text().strip()
 
     @property
     def chosen_text(self) -> str:
@@ -874,6 +897,9 @@ class InteractivePageCanvas(QWidget):
                     elif m.action == ActionType.DROP_SENTENCE:
                         painter.setPen(QPen(QColor(220, 38, 38, 220), 2))
                         painter.setBrush(QColor(220, 38, 38, 70))
+                    elif m.source == "logo_template":
+                        painter.setPen(QPen(QColor(20, 184, 166, 235), 2))
+                        painter.setBrush(QColor(20, 184, 166, 75))
                     elif m.source in ("manual", "learned_rl"):
                         painter.setPen(QPen(QColor(56, 189, 248, 230), 2))
                         painter.setBrush(QColor(56, 189, 248, 70))
@@ -942,6 +968,7 @@ class ReviewStudioDialog(QDialog):
         session: Optional[SessionData] = None,
         on_finish_export_zip: Optional[Callable[[], Optional[Path]]] = None,
         analytics_store: Optional[AnalyticsStore] = None,
+        global_policy: Optional[PolicyConfig] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -951,6 +978,7 @@ class ReviewStudioDialog(QDialog):
 
         self._pipeline = pipeline
         self._policy = policy
+        self._global_policy = global_policy
         self._output_dir = output_dir
         self._batch_rows = batch_rows
         self._analyses_by_row = analyses_by_row
@@ -1612,6 +1640,7 @@ class ReviewStudioDialog(QDialog):
                 "<b>Highlight colors:</b><br>"
                 "<span style='color:#60a5fa;'>■ Blue</span> — Personal information<br>"
                 "<span style='color:#f87171;'>■ Red</span> — Full sentence rule<br>"
+                "<span style='color:#2dd4bf;'>■ Teal</span> — Logo / screenshot visual match<br>"
                 "<span style='color:#38bdf8;'>■ Sky Blue</span> — Added by you / learned pattern<br>"
                 "<span style='color:#94a3b8;'>□ Dashed Gray</span> — Kept visible (will not be hidden)"
             ),
@@ -2456,19 +2485,20 @@ class ReviewStudioDialog(QDialog):
             )
             learn_text = enclosing_sent.text
         elif dlg.is_visual_only or not dlg.chosen_text:
+            logo_label = dlg.logo_name or tr("Drawn Box")
             new_match = DetectionMatch(
                 page_index=self._current_page,
                 start_char=0,
                 end_char=0,
-                entity_type="MANUAL_VISUAL",
+                entity_type="LOGO_MATCH" if dlg.learn_scope != "once" else "MANUAL_VISUAL",
                 source="manual",
-                rule_name="Drawn Box",
+                rule_name=f"Logo: {logo_label}" if dlg.learn_scope != "once" else "Drawn Box",
                 action=ActionType.REDACT_SPAN,
                 score=1.0,
                 bboxes=[pdf_box],
                 approved=True,
                 manual=True,
-                matched_text="",
+                matched_text=f"[Logo: {logo_label}]" if dlg.learn_scope != "once" else "",
             )
             learn_text = ""
         else:
@@ -2491,7 +2521,45 @@ class ReviewStudioDialog(QDialog):
         self._current_analysis.matches.append(new_match)
         self._selected_match_id = new_match.id
 
-        if learn_text and dlg.learn_scope != "once":
+        # Visual screenshot / logo rule learning (Everywhere in this session OR Always globally)
+        if (dlg.is_visual_only or not learn_text) and dlg.learn_scope != "once" and self._open_doc is not None:
+            existing_count = len(self._policy.logo_templates) + (
+                len(self._session.local_logo_templates) if self._session is not None else 0
+            )
+            t_name = dlg.logo_name or f"Logo {existing_count + 1}"
+            tmpl = crop_pdf_box_to_logo_template(
+                doc=self._open_doc,
+                page_index=self._current_page,
+                pdf_box=pdf_box,
+                name=t_name,
+                extra_rotation=int(getattr(page_info, "rotation", 0)),
+            )
+            if dlg.learn_scope == "global":
+                target_pol = self._global_policy if self._global_policy is not None else self._policy
+                target_pol.logo_templates.append(tmpl)
+                if self._global_policy is not None:
+                    save_policy(self._global_policy)
+                if self._policy is not target_pol:
+                    self._policy.logo_templates.append(tmpl)
+            elif self._session is not None:
+                self._session.local_logo_templates.append(tmpl)
+                self._policy.logo_templates.append(tmpl)
+
+            # Immediately match similar logos across all unlocked documents in this session
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                for r_idx, an in self._analyses_by_row.items():
+                    if r_idx in self._approved_rows:
+                        continue
+                    self._pipeline.apply_logo_templates_to_analysis(
+                        an,
+                        [tmpl],
+                        open_doc=self._doc_cache.get(r_idx),
+                    )
+            finally:
+                QApplication.restoreOverrideCursor()
+            self._on_learning_updated()
+        elif learn_text and dlg.learn_scope != "once":
             is_session_only = (dlg.learn_scope == "session" and self._session is not None)
             if is_session_only and not dlg.learn_as_pattern:
                 add_local_phrase_rule(

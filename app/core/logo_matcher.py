@@ -1,0 +1,289 @@
+"""Offline multi-scale visual template matcher for hiding logos, stamps, and letterheads."""
+
+from __future__ import annotations
+
+import base64
+import io
+from pathlib import Path
+from typing import Optional
+
+import cv2
+import numpy as np
+import pymupdf as fitz
+from PIL import Image
+
+from app.core.models import (
+    ActionType,
+    BoundingBox,
+    DetectionMatch,
+    LogoTemplate,
+    PageContent,
+)
+
+# Normalized DPI for visual template matching (fast & crisp across digital PDFs and scans).
+MATCH_DPI = 150
+_DEFAULT_SCALES: tuple[float, ...] = (0.55, 0.65, 0.75, 0.85, 0.93, 1.0, 1.08, 1.18, 1.32, 1.50)
+
+
+def pil_image_to_logo_template(
+    img: Image.Image,
+    name: str,
+    threshold: float = 0.78,
+    max_side: int = 420,
+) -> LogoTemplate:
+    """Normalize a PIL image (uploaded file, clipboard snip, or PDF crop) into a LogoTemplate."""
+    rgb = img.convert("RGB")
+    if max(rgb.width, rgb.height) > max_side:
+        scale = max_side / float(max(rgb.width, rgb.height))
+        rgb = rgb.resize(
+            (max(8, int(round(rgb.width * scale))), max(8, int(round(rgb.height * scale)))),
+            Image.Resampling.LANCZOS,
+        )
+    buf = io.BytesIO()
+    rgb.save(buf, format="PNG", optimize=True)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return LogoTemplate(
+        name=name.strip() or "Logo",
+        image_b64=b64,
+        enabled=True,
+        threshold=threshold,
+        width_px=rgb.width,
+        height_px=rgb.height,
+    )
+
+
+def file_to_logo_template(path: Path, name: Optional[str] = None, threshold: float = 0.78) -> LogoTemplate:
+    """Load an image screenshot from disk into a LogoTemplate."""
+    with Image.open(path) as img:
+        return pil_image_to_logo_template(img, name=name or path.stem, threshold=threshold)
+
+
+def crop_pdf_box_to_logo_template(
+    doc: fitz.Document,
+    page_index: int,
+    pdf_box: BoundingBox,
+    name: str,
+    extra_rotation: int = 0,
+    threshold: float = 0.78,
+) -> LogoTemplate:
+    """Render a PDF page region at MATCH_DPI and turn it directly into a LogoTemplate."""
+    page = doc[page_index]
+    norm_rot = int(extra_rotation) % 360
+    orig_rot = int(page.rotation)
+    if norm_rot:
+        page.set_rotation((orig_rot + norm_rot) % 360)
+    try:
+        clip = fitz.Rect(pdf_box.x0, pdf_box.y0, pdf_box.x1, pdf_box.y1) & page.rect
+        if clip.is_empty or clip.width < 2 or clip.height < 2:
+            clip = page.rect
+        pix = page.get_pixmap(dpi=MATCH_DPI, clip=clip, alpha=False)
+        pil_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        return pil_image_to_logo_template(pil_img, name=name, threshold=threshold)
+    finally:
+        if norm_rot:
+            page.set_rotation(orig_rot)
+
+
+def decode_logo_template_bgr(tmpl: LogoTemplate) -> Optional[np.ndarray]:
+    """Decode LogoTemplate.image_b64 into an OpenCV BGR uint8 image."""
+    try:
+        raw = base64.b64decode(tmpl.image_b64)
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None or bgr.shape[0] < 8 or bgr.shape[1] < 8:
+            return None
+        return bgr
+    except Exception:
+        return None
+
+
+def _is_color_image(bgr: np.ndarray) -> bool:
+    """Return True if an image has meaningful color saturation (not near-grayscale)."""
+    diff_bg = np.mean(np.abs(bgr[:, :, 0].astype(np.int16) - bgr[:, :, 1].astype(np.int16)))
+    diff_gr = np.mean(np.abs(bgr[:, :, 1].astype(np.int16) - bgr[:, :, 2].astype(np.int16)))
+    return (diff_bg + diff_gr) > 10.0
+
+
+def _iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    ix0 = max(a[0], b[0])
+    iy0 = max(a[1], b[1])
+    ix1 = min(a[2], b[2])
+    iy1 = min(a[3], b[3])
+    iw = max(0, ix1 - ix0)
+    ih = max(0, iy1 - iy0)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    area_a = max(1, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / float(area_a + area_b - inter)
+
+
+def _nms_boxes(
+    candidates: list[tuple[float, int, int, int, int]],
+    iou_threshold: float = 0.28,
+) -> list[tuple[float, int, int, int, int]]:
+    """Greedy non-maximum suppression keeping highest-confidence boxes."""
+    ordered = sorted(candidates, key=lambda c: c[0], reverse=True)
+    kept: list[tuple[float, int, int, int, int]] = []
+    for cand in ordered:
+        cbox = (cand[1], cand[2], cand[3], cand[4])
+        if any(_iou(cbox, (k[1], k[2], k[3], k[4])) >= iou_threshold for k in kept):
+            continue
+        kept.append(cand)
+    return kept
+
+
+class LogoMatcher:
+    """Multi-scale OpenCV template matcher (handles colored & grayscale logos across scales and scans)."""
+
+    def __init__(self, dpi: int = MATCH_DPI, scales: tuple[float, ...] = _DEFAULT_SCALES) -> None:
+        self.dpi = dpi
+        self.scales = scales
+
+    def match_template_on_image(
+        self,
+        page_bgr: np.ndarray,
+        page_gray: np.ndarray,
+        tmpl_bgr: np.ndarray,
+        threshold: float = 0.78,
+        max_hits_per_page: int = 12,
+    ) -> list[tuple[float, int, int, int, int]]:
+        """Find all non-overlapping matches of tmpl_bgr inside page_bgr.
+
+        Returns list of (score, x0_px, y0_px, x1_px, y1_px).
+        """
+        ph, pw = page_gray.shape[:2]
+        th, tw = tmpl_bgr.shape[:2]
+        tmpl_gray = cv2.cvtColor(tmpl_bgr, cv2.COLOR_BGR2GRAY)
+
+        # Reject near-uniform blank templates (e.g. a solid white/black box) so they never match everything
+        if float(np.std(tmpl_gray)) < 8.0:
+            return []
+
+        use_color = _is_color_image(tmpl_bgr) and _is_color_image(page_bgr)
+        candidates: list[tuple[float, int, int, int, int]] = []
+
+        for scale in self.scales:
+            sw = int(round(tw * scale))
+            sh = int(round(th * scale))
+            if sw < 14 or sh < 14 or sw > pw - 2 or sh > ph - 2:
+                continue
+
+            interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+            if use_color:
+                scaled_tmpl = cv2.resize(tmpl_bgr, (sw, sh), interpolation=interp)
+                res = cv2.matchTemplate(page_bgr, scaled_tmpl, cv2.TM_CCOEFF_NORMED)
+            else:
+                scaled_tmpl = cv2.resize(tmpl_gray, (sw, sh), interpolation=interp)
+                res = cv2.matchTemplate(page_gray, scaled_tmpl, cv2.TM_CCOEFF_NORMED)
+
+            ys, xs = np.where(res >= threshold)
+            if len(xs) == 0:
+                continue
+
+            # Keep top local peaks per scale before global NMS to stay fast on dense correlation peaks
+            scores = res[ys, xs]
+            order = np.argsort(scores)[::-1][:40]
+            scale_cands: list[tuple[float, int, int, int, int]] = []
+            for idx in order:
+                sc = float(scores[idx])
+                x0 = int(xs[idx])
+                y0 = int(ys[idx])
+                # Verify local patch variance so solid regions never slip through
+                patch = page_gray[y0 : y0 + sh, x0 : x0 + sw]
+                if float(np.std(patch)) < 6.0:
+                    continue
+                scale_cands.append((sc, x0, y0, x0 + sw, y0 + sh))
+
+            candidates.extend(_nms_boxes(scale_cands, iou_threshold=0.35))
+
+        if not candidates:
+            return []
+
+        return _nms_boxes(candidates, iou_threshold=0.28)[:max_hits_per_page]
+
+    def find_matches_on_page(
+        self,
+        doc: fitz.Document,
+        page_info: PageContent,
+        templates: list[LogoTemplate],
+    ) -> list[DetectionMatch]:
+        """Run all enabled LogoTemplates against a single rendered PDF page."""
+        active = [t for t in templates if t.enabled and t.image_b64]
+        if not active:
+            return []
+
+        decoded: list[tuple[LogoTemplate, np.ndarray]] = []
+        for t in active:
+            bgr = decode_logo_template_bgr(t)
+            if bgr is not None:
+                decoded.append((t, bgr))
+        if not decoded:
+            return []
+
+        pdf_page = doc[page_info.page_index]
+        extra_rot = int(getattr(page_info, "rotation", 0)) % 360
+        orig_rot = int(pdf_page.rotation)
+        if extra_rot:
+            pdf_page.set_rotation((orig_rot + extra_rot) % 360)
+        try:
+            pix = pdf_page.get_pixmap(dpi=self.dpi, alpha=False)
+        finally:
+            if extra_rot:
+                pdf_page.set_rotation(orig_rot)
+
+        rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        page_bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        page_gray = cv2.cvtColor(page_bgr, cv2.COLOR_BGR2GRAY)
+
+        scale_x = page_info.width / float(max(1, pix.width))
+        scale_y = page_info.height / float(max(1, pix.height))
+
+        matches: list[DetectionMatch] = []
+        for tmpl, tmpl_bgr in decoded:
+            hits = self.match_template_on_image(
+                page_bgr=page_bgr,
+                page_gray=page_gray,
+                tmpl_bgr=tmpl_bgr,
+                threshold=tmpl.threshold,
+            )
+            for sc, x0, y0, x1, y1 in hits:
+                pdf_box = BoundingBox(
+                    x0=max(0.0, x0 * scale_x),
+                    y0=max(0.0, y0 * scale_y),
+                    x1=min(page_info.width, x1 * scale_x),
+                    y1=min(page_info.height, y1 * scale_y),
+                )
+                matches.append(
+                    DetectionMatch(
+                        page_index=page_info.page_index,
+                        start_char=0,
+                        end_char=0,
+                        entity_type="LOGO_MATCH",
+                        source="logo_template",
+                        rule_name=f"Logo: {tmpl.name}",
+                        action=ActionType.REDACT_SPAN,
+                        score=round(float(sc), 4),
+                        bboxes=[pdf_box],
+                        approved=True,
+                        manual=False,
+                        matched_text=f"[Logo: {tmpl.name}]",
+                    )
+                )
+        return matches
+
+    def find_matches_in_doc(
+        self,
+        doc: fitz.Document,
+        pages: list[PageContent],
+        templates: list[LogoTemplate],
+    ) -> list[DetectionMatch]:
+        """Run all enabled LogoTemplates across every page in doc."""
+        active = [t for t in templates if t.enabled and t.image_b64]
+        if not active:
+            return []
+        all_hits: list[DetectionMatch] = []
+        for page_info in pages:
+            all_hits.extend(self.find_matches_on_page(doc, page_info, active))
+        return all_hits

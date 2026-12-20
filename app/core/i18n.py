@@ -807,6 +807,48 @@ PL_TRANSLATIONS: dict[str, str] = {
     "Restore recommended categories (keeps dates visible by default)": (
         "Przywróć zalecane kategorie (daty pozostają domyślnie widoczne)"
     ),
+
+    # --- Logos & Visual Screenshot Matching ---
+    "Logos && Visual Rules": "Logo i elementy graficzne",
+    "Logos & Visual Rules": "Logo i elementy graficzne",
+    "Upload or paste screenshots of company logos, stamps, or letterheads to hide matching visuals automatically across all sessions.": (
+        "Wgraj lub wklej zrzuty ekranu logotypów firm, pieczątek lub nagłówków, aby automatycznie ukrywać podobne elementy we wszystkich sesjach."
+    ),
+    "+ Upload Screenshot...": "+ Wgraj zrzut ekranu...",
+    "📋 Paste Screenshot": "📋 Wklej ze schowka",
+    "Paste a screenshot from clipboard (e.g. captured with Win+Shift+S)": (
+        "Wklej zrzut ekranu ze schowka (np. wycięty skrótem Win+Shift+S)"
+    ),
+    "No logo or screenshot rules yet. Click '+ Upload Screenshot...' or copy a snip with Win+Shift+S and click 'Paste Screenshot'.": (
+        "Brak reguł graficznych. Kliknij „+ Wgraj zrzut ekranu...” albo wytnij fragment skrótem Win+Shift+S i kliknij „Wklej ze schowka”."
+    ),
+    "Enable or disable this logo rule": "Włącz lub wyłącz tę regułę graficzną",
+    "Strict (85%)": "Ścisłe (85%)",
+    "Balanced (78%)": "Zrównoważone (78%)",
+    "Flexible (68%)": "Elastyczne (68%)",
+    "How closely a region must resemble this screenshot to be hidden": (
+        "Jak dokładnie fragment strony musi przypominać ten zrzut, aby został ukryty"
+    ),
+    "Select Logo or Screenshot Image": "Wybierz obraz logo lub zrzut ekranu",
+    "Images (*.png *.jpg *.jpeg *.bmp *.webp)": "Obrazy (*.png *.jpg *.jpeg *.bmp *.webp)",
+    "Name This Logo Rule": "Nazwij tę regułę graficzną",
+    "Give this logo or stamp a short name:": "Nadaj temu logo lub pieczątce krótką nazwę:",
+    "Invalid Image": "Nieprawidłowy obraz",
+    "Could not read image:\n{exc}": "Nie udało się odczytać obrazu:\n{exc}",
+    "No Screenshot in Clipboard": "Brak zrzutu w schowku",
+    "Copy a screenshot first (for example using Win+Shift+S), then click 'Paste Screenshot'.": (
+        "Najpierw skopiuj zrzut ekranu (np. skrótem Win+Shift+S), a następnie kliknij „Wklej ze schowka”."
+    ),
+    "Logos && Screenshots for This Session": "Logo i zrzuty ekranu dla tej sesji",
+    "No session logos yet. Upload or paste a logo screenshot to hide matching visuals in this session.": (
+        "Brak logotypów dla tej sesji. Wgraj lub wklej zrzut ekranu, aby ukrywać pasujące elementy w tej sesji."
+    ),
+    "Save Globally": "Zapisz globalnie",
+    "Copy this logo rule into Global Settings so it applies to all future sessions": (
+        "Skopiuj tę regułę graficzną do Ustawień globalnych, aby działała we wszystkich przyszłych sesjach"
+    ),
+    "Logo / stamp name (e.g. Company Logo)": "Nazwa logo / pieczątki (np. Logo firmy)",
+    "Drawn Box": "Narysowana ramka",
     (
         "<b>How to review a document:</b><br>"
         "• <b>Click</b> any highlight to select it and show its corner resize handles.<br>"
@@ -824,6 +866,7 @@ PL_TRANSLATIONS: dict[str, str] = {
         "<b>Highlight colors:</b><br>"
         "<span style='color:#60a5fa;'>■ Blue</span> — Personal information<br>"
         "<span style='color:#f87171;'>■ Red</span> — Full sentence rule<br>"
+        "<span style='color:#2dd4bf;'>■ Teal</span> — Logo / screenshot visual match<br>"
         "<span style='color:#38bdf8;'>■ Sky Blue</span> — Added by you / learned pattern<br>"
         "<span style='color:#94a3b8;'>□ Dashed Gray</span> — Kept visible (will not be hidden)"
     ): (
@@ -843,6 +886,7 @@ PL_TRANSLATIONS: dict[str, str] = {
         "<b>Kolory zaznaczeń:</b><br>"
         "<span style='color:#60a5fa;'>■ Niebieski</span> — Dane osobowe<br>"
         "<span style='color:#f87171;'>■ Czerwony</span> — Reguła pełnego zdania<br>"
+        "<span style='color:#2dd4bf;'>■ Morski</span> — Dopasowanie wizualne logo / zrzutu ekranu<br>"
         "<span style='color:#38bdf8;'>■ Błękitny</span> — Dodane przez Ciebie / wyuczony wzorzec<br>"
         "<span style='color:#94a3b8;'>□ Szara przerywana</span> — Pozostawione widoczne (nie zostanie ukryte)"
     ),

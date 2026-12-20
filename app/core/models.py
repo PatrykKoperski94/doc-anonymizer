@@ -129,6 +129,18 @@ DEFAULT_PII_ENTITIES: list[str] = [
 ]
 
 
+class LogoTemplate(BaseModel):
+    """A saved screenshot / logo template to visually detect and redact across pages."""
+
+    id: str = Field(default_factory=lambda: f"logo-{uuid.uuid4().hex[:8]}")
+    name: str
+    image_b64: str  # Base64-encoded PNG crop (self-contained inside policy/session JSON)
+    enabled: bool = True
+    threshold: float = Field(default=0.78, ge=0.55, le=0.98)
+    width_px: int = 0
+    height_px: int = 0
+
+
 class PolicyConfig(BaseModel):
     """Complete anonymization configuration persisted as policy.json."""
 
@@ -144,6 +156,7 @@ class PolicyConfig(BaseModel):
     semantic_enabled: bool = True
     allowlist: list[str] = Field(default_factory=list)
     sentence_rules: list[SentenceRule] = Field(default_factory=list)
+    logo_templates: list[LogoTemplate] = Field(default_factory=list)
 
 
 class FileProcessResult(BaseModel):

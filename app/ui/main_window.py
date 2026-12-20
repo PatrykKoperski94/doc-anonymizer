@@ -49,7 +49,8 @@ from app.core.analytics_store import (
 )
 from app.core.exporter_bundle import export_session_to_zip
 from app.core.i18n import tr
-from app.core.models import FileProcessResult, PolicyConfig, SentenceRule
+from app.core.logo_matcher import file_to_logo_template, pil_image_to_logo_template
+from app.core.models import FileProcessResult, LogoTemplate, PolicyConfig, SentenceRule
 from app.core.paths import get_assets_dir
 from app.core.pipeline import (
     AnonymizerPipeline,
@@ -62,10 +63,16 @@ from app.core.session_store import (
     SessionDocument,
     SessionStore,
     build_effective_policy,
+    promote_logo_to_global,
     promote_rule_to_global,
 )
 from app.ui.global_settings_dialog import GlobalSettingsDialog
-from app.ui.pages_settings import _FRIENDLY_ACTION_LABELS, _FRIENDLY_MODE_LABELS
+from app.ui.pages_settings import (
+    _FRIENDLY_ACTION_LABELS,
+    _FRIENDLY_MODE_LABELS,
+    pil_image_from_qimage,
+    qpixmap_from_logo_b64,
+)
 from app.ui.review_dialog import ReviewStudioDialog
 from app.ui.rules_tab import RuleEditorDialog
 from app.ui.session_browser import SessionBrowserPage, WelcomePage
@@ -505,6 +512,33 @@ class MainWindow(QMainWindow):
         scroll.setWidget(self._local_cards_host)
         lay.addWidget(scroll, 2)
 
+        # Session-Scoped Logos & Screenshots section
+        logo_box = QGroupBox(tr("Logos && Screenshots for This Session"))
+        ll = QVBoxLayout(logo_box)
+        ll.setSpacing(8)
+        logo_bar = QHBoxLayout()
+        btn_up_logo = QPushButton(tr("+ Upload Screenshot..."))
+        btn_up_logo.clicked.connect(self._upload_local_logo)
+        btn_paste_logo = QPushButton(tr("📋 Paste Screenshot"))
+        btn_paste_logo.setToolTip(tr("Paste a screenshot from clipboard (e.g. captured with Win+Shift+S)"))
+        btn_paste_logo.clicked.connect(self._paste_local_logo)
+        logo_bar.addWidget(btn_up_logo)
+        logo_bar.addWidget(btn_paste_logo)
+        logo_bar.addStretch(1)
+        ll.addLayout(logo_bar)
+
+        logo_scroll = QScrollArea()
+        logo_scroll.setWidgetResizable(True)
+        logo_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        logo_scroll.setMaximumHeight(165)
+        self._local_logos_host = QWidget()
+        self._local_logos_lay = QVBoxLayout(self._local_logos_host)
+        self._local_logos_lay.setContentsMargins(0, 0, 4, 0)
+        self._local_logos_lay.setSpacing(6)
+        logo_scroll.setWidget(self._local_logos_host)
+        ll.addWidget(logo_scroll)
+        lay.addWidget(logo_box, 1)
+
         allow_box = QGroupBox(tr("Always Keep Visible in This Session (one per line)"))
         al = QVBoxLayout(allow_box)
         self._txt_local_allow = QPlainTextEdit()
@@ -684,6 +718,7 @@ class MainWindow(QMainWindow):
 
         self._refresh_files_table()
         self._rebuild_local_rule_cards()
+        self._rebuild_local_logo_cards()
         self._update_action_buttons()
 
     def _save_active_session(self) -> None:
@@ -835,6 +870,149 @@ class MainWindow(QMainWindow):
         promoted = promote_rule_to_global(
             session=self._active_session,
             rule_id=rule.id,
+            global_policy=self._global_policy,
+            remove_from_session=False,
+        )
+        if promoted is not None:
+            save_policy(self._global_policy)
+            self.statusBar().showMessage(tr("Added \"{name}\" to Global Settings.", name=promoted.name))
+            QMessageBox.information(
+                self,
+                tr("Added to Global Settings"),
+                tr("\"{name}\" will now apply automatically to all future sessions.", name=promoted.name),
+            )
+
+    # ------------------------------------------------------------------
+    # Session-Scoped Logos & Screenshots + Promote to Global
+    # ------------------------------------------------------------------
+
+    def _rebuild_local_logo_cards(self) -> None:
+        while self._local_logos_lay.count():
+            item = self._local_logos_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        if self._active_session is None or not self._active_session.local_logo_templates:
+            empty = QLabel(
+                tr("No session logos yet. Upload or paste a logo screenshot to hide matching visuals in this session.")
+            )
+            empty.setObjectName("mutedLabel")
+            empty.setWordWrap(True)
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setContentsMargins(10, 14, 10, 14)
+            self._local_logos_lay.addWidget(empty)
+            self._local_logos_lay.addStretch(1)
+            return
+
+        for idx, tmpl in enumerate(self._active_session.local_logo_templates):
+            self._local_logos_lay.addWidget(self._build_local_logo_card(idx, tmpl))
+        self._local_logos_lay.addStretch(1)
+
+    def _build_local_logo_card(self, idx: int, tmpl: LogoTemplate) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        row = QHBoxLayout(card)
+        row.setContentsMargins(10, 6, 10, 6)
+        row.setSpacing(10)
+
+        chk = QCheckBox("")
+        chk.setChecked(tmpl.enabled)
+        chk.toggled.connect(lambda checked, i=idx: self._toggle_local_logo(i, checked))
+        row.addWidget(chk)
+
+        thumb = QLabel()
+        thumb.setFixedSize(64, 42)
+        thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        thumb.setStyleSheet(
+            "background-color: #f8fafc; border: 1px solid #334155; border-radius: 5px; padding: 2px;"
+        )
+        pm = qpixmap_from_logo_b64(tmpl.image_b64, 58, 36)
+        if not pm.isNull():
+            thumb.setPixmap(pm)
+        row.addWidget(thumb)
+
+        lbl = QLabel(f"<b>{tmpl.name}</b>  <span style='color:#94a3b8;'>({tmpl.width_px}×{tmpl.height_px} px)</span>")
+        row.addWidget(lbl, 1)
+
+        btn_prom = QPushButton(tr("Save Globally"))
+        btn_prom.setToolTip(tr("Copy this logo rule into Global Settings so it applies to all future sessions"))
+        btn_prom.clicked.connect(lambda _=False, i=idx: self._promote_local_logo(i))
+        btn_del = QPushButton(tr("Remove"))
+        btn_del.setObjectName("dangerBtn")
+        btn_del.clicked.connect(lambda _=False, i=idx: self._delete_local_logo(i))
+        row.addWidget(btn_prom)
+        row.addWidget(btn_del)
+        return card
+
+    def _upload_local_logo(self) -> None:
+        if self._active_session is None:
+            return
+        path_str, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("Select Logo or Screenshot Image"),
+            "",
+            tr("Images (*.png *.jpg *.jpeg *.bmp *.webp)"),
+        )
+        if not path_str:
+            return
+        p = Path(path_str)
+        name, ok = QInputDialog.getText(
+            self,
+            tr("Name This Logo Rule"),
+            tr("Give this logo or stamp a short name:"),
+            text=p.stem,
+        )
+        if not ok:
+            return
+        try:
+            tmpl = file_to_logo_template(p, name=name.strip() or p.stem)
+        except Exception as exc:
+            QMessageBox.warning(self, tr("Invalid Image"), tr("Could not read image:\n{exc}", exc=exc))
+            return
+        self._active_session.local_logo_templates.append(tmpl)
+        self._save_active_session()
+
+    def _paste_local_logo(self) -> None:
+        if self._active_session is None:
+            return
+        qimg = QApplication.clipboard().image()
+        if qimg.isNull():
+            QMessageBox.information(
+                self,
+                tr("No Screenshot in Clipboard"),
+                tr("Copy a screenshot first (for example using Win+Shift+S), then click 'Paste Screenshot'."),
+            )
+            return
+        default_name = f"Logo {len(self._active_session.local_logo_templates) + 1}"
+        name, ok = QInputDialog.getText(
+            self,
+            tr("Name This Logo Rule"),
+            tr("Give this logo or stamp a short name:"),
+            text=default_name,
+        )
+        if not ok:
+            return
+        tmpl = pil_image_to_logo_template(pil_image_from_qimage(qimg), name=name.strip() or default_name)
+        self._active_session.local_logo_templates.append(tmpl)
+        self._save_active_session()
+
+    def _toggle_local_logo(self, idx: int, enabled: bool) -> None:
+        if self._active_session and 0 <= idx < len(self._active_session.local_logo_templates):
+            self._active_session.local_logo_templates[idx].enabled = enabled
+            self._session_store.save_session(self._active_session)
+
+    def _delete_local_logo(self, idx: int) -> None:
+        if self._active_session and 0 <= idx < len(self._active_session.local_logo_templates):
+            self._active_session.local_logo_templates.pop(idx)
+            self._save_active_session()
+
+    def _promote_local_logo(self, idx: int) -> None:
+        if self._active_session is None or not (0 <= idx < len(self._active_session.local_logo_templates)):
+            return
+        tmpl = self._active_session.local_logo_templates[idx]
+        promoted = promote_logo_to_global(
+            session=self._active_session,
+            logo_id=tmpl.id,
             global_policy=self._global_policy,
             remove_from_session=False,
         )
@@ -1242,6 +1420,7 @@ class MainWindow(QMainWindow):
         dlg = ReviewStudioDialog(
             pipeline=self._pipeline,
             policy=effective_policy,
+            global_policy=self._global_policy,
             output_dir=default_dir,
             batch_rows=reviewable_rows,
             analyses_by_row=analyses_by_row,

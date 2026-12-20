@@ -18,11 +18,13 @@ from app.core.ingestion import (
     is_supported_file,
     open_as_pdf_document,
 )
+from app.core.logo_matcher import LogoMatcher
 from app.core.models import (
     ActionType,
     BoundingBox,
     DetectionMatch,
     FileProcessResult,
+    LogoTemplate,
     PageContent,
     PolicyConfig,
     SentenceSpan,
@@ -141,6 +143,7 @@ class AnonymizerPipeline:
         self.pii_detector = PiiDetector(models_dir=self.models_dir)
         self.semantic_matcher = SemanticMatcher(cache_dir=self.models_dir / "embeddings")
         self.sentence_rules = SentenceRuleEngine(semantic_matcher=self.semantic_matcher)
+        self.logo_matcher = LogoMatcher()
         self.feedback_learner = FeedbackLearner(
             store_path=feedback_store_path,
             semantic_matcher=self.semantic_matcher,
@@ -185,20 +188,25 @@ class AnonymizerPipeline:
         input_path: Path,
         policy: PolicyConfig,
     ) -> DocumentAnalysis:
-        """Ingest, OCR (if scanned), and detect all PII + user rules + learned RL matches."""
+        """Ingest, OCR (if scanned), and detect all PII + user rules + logo templates + learned RL matches."""
         doc = open_as_pdf_document(input_path)
+        logo_matches: list[DetectionMatch] = []
         try:
             pages = extract_pages(
                 doc,
                 ocr_engine=self.ocr_engine,
                 ocr_dpi=policy.ocr_dpi,
             )
+            if policy.logo_templates:
+                logo_matches = self.logo_matcher.find_matches_in_doc(doc, pages, policy.logo_templates)
         finally:
             doc.close()
 
         all_matches: list[DetectionMatch] = []
         for page in pages:
             all_matches.extend(self._detect_page_matches(page, policy=policy))
+        all_matches.extend(logo_matches)
+        all_matches.sort(key=lambda m: (m.page_index, m.start_char))
 
         return DocumentAnalysis(input_path=input_path, pages=pages, matches=all_matches)
 
@@ -207,7 +215,7 @@ class AnonymizerPipeline:
         analysis: DocumentAnalysis,
         policy: PolicyConfig,
     ) -> DocumentAnalysis:
-        """Re-run PII + global/session rules + RL on cached OCR pages WITHOUT re-running OCR!
+        """Re-run PII + global/session rules + logo templates + RL on cached OCR pages WITHOUT re-running OCR!
 
         Preserves all user-drawn manual boxes so editing rules inside a session is instant.
         """
@@ -215,10 +223,65 @@ class AnonymizerPipeline:
         fresh_matches: list[DetectionMatch] = []
         for page in analysis.pages:
             fresh_matches.extend(self._detect_page_matches(page, policy=policy))
+
+        active_logos = [t for t in policy.logo_templates if t.enabled and t.image_b64]
+        if active_logos and analysis.input_path.exists():
+            doc = open_as_pdf_document(analysis.input_path)
+            try:
+                fresh_matches.extend(self.logo_matcher.find_matches_in_doc(doc, analysis.pages, active_logos))
+            finally:
+                doc.close()
+
         fresh_matches.extend(manual_boxes)
         fresh_matches.sort(key=lambda m: (m.page_index, m.start_char))
         analysis.matches = fresh_matches
         return analysis
+
+    def apply_logo_templates_to_analysis(
+        self,
+        analysis: DocumentAnalysis,
+        templates: list[LogoTemplate],
+        open_doc=None,
+    ) -> int:
+        """Match one or more LogoTemplates across all pages of an existing DocumentAnalysis without re-OCR."""
+        active = [t for t in templates if t.enabled and t.image_b64]
+        if not active:
+            return 0
+        owns_doc = open_doc is None
+        doc = open_doc if open_doc is not None else open_as_pdf_document(analysis.input_path)
+        try:
+            hits = self.logo_matcher.find_matches_in_doc(doc, analysis.pages, active)
+        finally:
+            if owns_doc:
+                doc.close()
+
+        added = 0
+        for cand in hits:
+            if not cand.bboxes:
+                continue
+            cb = cand.bboxes[0]
+            already_covered = False
+            for ex in analysis.matches:
+                if ex.page_index != cand.page_index or not ex.approved:
+                    continue
+                for eb in ex.bboxes:
+                    ix0, iy0 = max(cb.x0, eb.x0), max(cb.y0, eb.y0)
+                    ix1, iy1 = min(cb.x1, eb.x1), min(cb.y1, eb.y1)
+                    if ix1 > ix0 and iy1 > iy0:
+                        inter = (ix1 - ix0) * (iy1 - iy0)
+                        c_area = max(1.0, (cb.x1 - cb.x0) * (cb.y1 - cb.y0))
+                        if inter / c_area >= 0.45:
+                            already_covered = True
+                            break
+                if already_covered:
+                    break
+            if not already_covered:
+                analysis.matches.append(cand)
+                added += 1
+
+        if added:
+            analysis.matches.sort(key=lambda m: (m.page_index, m.start_char))
+        return added
 
     def rotate_and_reanalyze_pages(
         self,
@@ -264,6 +327,10 @@ class AnonymizerPipeline:
                 if on_progress is not None:
                     on_progress(completed, total_steps, p_idx, "detect")
                 fresh_matches.extend(self._detect_page_matches(updated_page, policy=policy))
+                if policy.logo_templates:
+                    fresh_matches.extend(
+                        self.logo_matcher.find_matches_on_page(doc, updated_page, policy.logo_templates)
+                    )
                 completed += 1
                 if on_progress is not None:
                     on_progress(completed, total_steps, p_idx, "done")

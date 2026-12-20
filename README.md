@@ -27,7 +27,11 @@ All included executables (`pythonw.exe` and Qt/ONNX libraries) are official digi
   - *Scanned PDFs & Images:* Offline ONNX OCR (RapidOCR Latin EN/PL), burns solid black rectangles directly into pixels with zero hidden text behind boxes, and exports anonymized `.docx` transcriptions for images.
 - **Default Personal Information (EN + PL):**
   - Vendored `en_core_web_md` & `pl_core_news_md` spaCy NER models + Presidio.
-  - Checksum-validated recognizers for **PESEL**, **NIP**, **REGON**, **Polish ID Card**, **NRB / IBAN**, **EN/PL/US/UK phones**, **street addresses**, **postal codes**, emails, credit cards, and SSNs.
+  - High-recall detection for **people's names**, **company names** (`Sp. z o.o.`, `S.A.`, `Ltd.`, `Inc.`, `GmbH`, etc.), **phone numbers** (EN/PL/EU/US/UK), **KRS**, **PESEL**, **NIP**, **REGON**, **Polish ID Card**, **NRB / IBAN**, **street addresses**, **postal codes**, emails, credit cards, and SSNs.
+  - **Dates stay visible by default** and every category can be toggled on or off in **⚙ Settings → Personal Information**.
+- **Logo & Screenshot Visual Matching (Offline):**
+  - Upload a logo image or paste a clipboard screenshot (`Win+Shift+S`) in **⚙ Settings → Logos & Visual Rules** (global) or inside **Rules for This Session** (session-scoped, with 1-click **Save Globally**).
+  - Or draw a box directly over any logo, stamp, or letterhead during **Document Review** and choose **Everywhere in this session** or **Always** — the app automatically crops the logo and detects & hides similar-looking occurrences across scales on both color and scanned grayscale pages.
 - **Interactive Document Review Studio:**
   - Left document tray with approval status icons, bulk **Approve All**, and **Export (.zip)** dropdown (*This Document* or *All Approved*).
   - **Click** any highlight to select & show 4 corner drag-handles (resize or drag-move); **right-click** to keep visible, trim to a sub-phrase, split multi-line boxes, or delete.

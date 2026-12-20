@@ -27,6 +27,7 @@ from app.ui.pages_settings import (
     ExportOptionsPage,
     LanguageSettingsPage,
     LearnedMemoryPage,
+    LogoRulesPage,
     PlaygroundPage,
     SentenceRulesPage,
 )
@@ -112,6 +113,7 @@ class GlobalSettingsDialog(QDialog):
         for label in (
             tr("Personal Information"),
             tr("Catch Phrases & Rules"),
+            tr("Logos & Visual Rules"),
             tr("Learned Preferences"),
             tr("Export Options"),
             tr("Test Your Rules"),
@@ -132,6 +134,10 @@ class GlobalSettingsDialog(QDialog):
         self._rules_page = SentenceRulesPage(policy=self._policy)
         self._rules_page.policy_changed.connect(self._on_policy_updated)
         self._stack.addWidget(self._rules_page)
+
+        self._logos_page = LogoRulesPage(policy=self._policy)
+        self._logos_page.policy_changed.connect(self._on_policy_updated)
+        self._stack.addWidget(self._logos_page)
 
         self._rl_page = LearnedMemoryPage(pipeline=self._pipeline)
         self._rl_page.memory_changed.connect(self.memory_changed.emit)
@@ -181,19 +187,20 @@ class GlobalSettingsDialog(QDialog):
 
     def _on_nav_changed(self, idx: int) -> None:
         self._stack.setCurrentIndex(idx)
-        if idx == 2:
+        if idx == 3:
             self._rl_page.refresh()
-        elif idx == 5:
+        elif idx == 6:
             self._analytics_page.refresh()
 
     def _on_policy_updated(self, policy: PolicyConfig) -> None:
         self._policy = policy
         self._pii_page.sync_from_policy(policy)
         self._rules_page.sync_from_policy(policy)
+        self._logos_page.sync_from_policy(policy)
         self._export_page.sync_from_policy(policy)
         self.policy_changed.emit(policy)
 
     def _on_language_changed(self, lang: str) -> None:
         self.language_changed.emit(lang)
         # Defer rebuild by one event-loop tick so the triggering QRadioButton finishes safely.
-        QTimer.singleShot(0, lambda: self._build_ui(initial_tab=6))
+        QTimer.singleShot(0, lambda: self._build_ui(initial_tab=7))
