@@ -955,6 +955,10 @@ PL_TRANSLATIONS: dict[str, str] = {
     "Open the hidden local folder containing diagnostic crash reports": (
         "Otwórz ukryty lokalny folder z raportami diagnostycznymi awarii"
     ),
+    "OCR {o}/{t} • Info {a}/{t}": "OCR {o}/{t} • Analiza {a}/{t}",
+    "OCR: {o}/{p} p.  •  Analyzed: {a}/{p} p.  ({fd}/{ft} files)": (
+        "OCR: {o}/{p} str.  •  Przeanalizowano: {a}/{p} str.  ({fd}/{ft} plików)"
+    ),
     (
         "<b>How to review a document:</b><br>"
         "• <b>Click</b> any highlight to select it and show its corner resize handles.<br>"

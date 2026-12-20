@@ -306,5 +306,61 @@ def test_concurrent_multifile_multipage_scanned_ocr_stress(tmp_path) -> None:
         assert len(analysis.matches) >= 4
 
 
+def test_decoupled_batch_pipeline_preserves_partial_page_failures_and_retries(tmp_path, monkeypatch) -> None:
+    """Session-wide decoupled OCR + lagging Analysis streams across multiple files while isolating 1 failing page."""
+    pdf1 = _make_multipage_scanned_pdf(tmp_path / "batch_a.pdf", page_count=3)
+    pdf2 = _make_multipage_scanned_pdf(tmp_path / "batch_b.pdf", page_count=2)
+    pipeline = AnonymizerPipeline(feedback_store_path=tmp_path / "rl.json")
+    policy = PolicyConfig(processing_workers=2, use_gpu_acceleration=False, ocr_dpi=150)
+
+    real_recognize = pipeline.ocr_engine.recognize_image
+    state = {"n": 0}
+    import threading
+
+    lock = threading.Lock()
+
+    def flaky_once(image, page_width_pts, page_height_pts, force_cpu=False, prefer_gpu_only=False):
+        with lock:
+            state["n"] += 1
+            cur = state["n"]
+        # Fail ONLY calls 2 & 3 (one single scanned page + its auto-fallback)
+        if cur in (2, 3):
+            raise RuntimeError("Simulated isolated page failure in decoupled batch")
+        return real_recognize(image, page_width_pts, page_height_pts, force_cpu=force_cpu)
+
+    monkeypatch.setattr(pipeline.ocr_engine, "recognize_image", flaky_once)
+
+    finished: dict[int, tuple] = {}
+    batch_events: list[tuple] = []
+    pipeline.analyze_batch_decoupled(
+        items=[(0, pdf1), (1, pdf2)],
+        policy=policy,
+        on_batch_progress=lambda o, a, p, fd, ft, st: batch_events.append((o, a, p, fd, ft, st)),
+        on_file_finished=lambda row, res, an, dur: finished.__setitem__(row, (res, an, dur)),
+    )
+
+    assert set(finished.keys()) == {0, 1}
+    assert any(st == "ocr" for *_, st in batch_events)
+    assert any(st == "detect" for *_, st in batch_events)
+
+    all_pages = [p for _, an, _ in finished.values() for p in an.pages]
+    failed_pages = [p for p in all_pages if p.error_message]
+    healthy_pages = [p for p in all_pages if not p.error_message]
+    # Exactly 1 page failed across both files, while all 4 healthy pages succeeded!
+    assert len(all_pages) == 5
+    assert len(failed_pages) == 1
+    assert len(healthy_pages) == 4
+
+    # Find the doc with the failed page and verify retry_failed_pages recovers ONLY that page!
+    monkeypatch.setattr(pipeline.ocr_engine, "recognize_image", real_recognize)
+    for row, (res, an, _dur) in finished.items():
+        if any(p.error_message for p in an.pages):
+            assert res.status == "needs_review"
+            rec, still = pipeline.retry_failed_pages(an, policy=policy, use_safe_cpu_mode=True)
+            assert rec == 1 and still == 0
+            assert all(p.error_message is None for p in an.pages)
+
+
+
 
 

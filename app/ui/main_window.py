@@ -204,10 +204,12 @@ class QueuedScanJob:
 
 
 class SessionScanWorker(QThread):
-    """Parallelized background worker emitting live per-page & per-stage progress for a session."""
+    """Decoupled multi-stage background worker emitting live OCR & Analysis progress for a session."""
 
     file_started = Signal(str, int)
     file_stage_progress = Signal(str, int, str, int, int, str, int)
+    doc_dual_progress = Signal(str, int, int, int, int)
+    batch_dual_progress = Signal(str, int, int, int, int, int, str, int)
     file_finished = Signal(str, int, object, object, float)
     scan_finished = Signal(str, bool, bool)
 
@@ -255,6 +257,73 @@ class SessionScanWorker(QThread):
 
         total_work = len(work_indices)
         if total_work == 0:
+            self.scan_finished.emit(self.session_id, self._open_review_after, self._cancelled)
+            return
+
+        # Fast path: fresh session scans use the true session-wide 3-stage decoupled pipeline
+        # (Stage 0 PDF Producer -> Stage 1 Dedicated OCR Pool -> Stage 2 Lagging Analysis Pool)
+        # so OCR/GPU NEVER stalls between files waiting for NER/logos/saving!
+        if not self._reanalyze_cached_only and self._retry_rows is None:
+            batch_items = [(idx, Path(self._docs[idx].input_path)) for idx in work_indices]
+            doc_fracs: dict[int, float] = {idx: 0.0 for idx in work_indices}
+
+            def _on_decoupled_doc_prog(row_idx: int, ocr_d: int, an_d: int, tot_p: int, _fname: str) -> None:
+                if self._cancelled:
+                    return
+                tp = float(max(1, tot_p))
+                f_val = 0.03 + 0.72 * (ocr_d / tp) + 0.25 * (an_d / tp)
+                with self._progress_lock:
+                    doc_fracs[row_idx] = max(doc_fracs.get(row_idx, 0.0), min(1.0, f_val))
+                self.doc_dual_progress.emit(self.session_id, row_idx, ocr_d, an_d, tot_p)
+
+            def _on_decoupled_batch_prog(
+                ocr_tot: int,
+                an_tot: int,
+                pages_known: int,
+                files_done: int,
+                files_tot: int,
+                stage: str,
+            ) -> None:
+                if self._cancelled:
+                    return
+                with self._progress_lock:
+                    permille = self._compute_overall_permille(doc_fracs, total_work)
+                self.batch_dual_progress.emit(
+                    self.session_id,
+                    ocr_tot,
+                    an_tot,
+                    pages_known,
+                    files_done,
+                    files_tot,
+                    stage,
+                    permille,
+                )
+
+            def _on_decoupled_file_done(
+                row_idx: int,
+                res: FileProcessResult,
+                analysis: Optional[DocumentAnalysis],
+                dur: float,
+            ) -> None:
+                if self._cancelled:
+                    return
+                with self._progress_lock:
+                    doc_fracs[row_idx] = 1.0
+                self.file_finished.emit(self.session_id, row_idx, res, analysis, dur)
+
+            try:
+                self._pipeline.analyze_batch_decoupled(
+                    items=batch_items,
+                    policy=self._policy,
+                    on_file_started=lambda r: self.file_started.emit(self.session_id, r),
+                    on_doc_progress=_on_decoupled_doc_prog,
+                    on_batch_progress=_on_decoupled_batch_prog,
+                    on_file_finished=_on_decoupled_file_done,
+                    cancel_check=lambda: self._cancelled,
+                )
+            except Exception as exc:
+                log_handled_exception("SessionScanWorker.decoupled", exc)
+
             self.scan_finished.emit(self.session_id, self._open_review_after, self._cancelled)
             return
 
@@ -1742,6 +1811,8 @@ class MainWindow(QMainWindow):
         )
         self._worker.file_started.connect(self._on_file_started)
         self._worker.file_stage_progress.connect(self._on_file_stage_progress)
+        self._worker.doc_dual_progress.connect(self._on_doc_dual_progress)
+        self._worker.batch_dual_progress.connect(self._on_batch_dual_progress)
         self._worker.file_finished.connect(self._on_file_finished)
         self._worker.scan_finished.connect(self._on_scan_finished)
 
@@ -1854,6 +1925,53 @@ class MainWindow(QMainWindow):
                 item = QTableWidgetItem(f"{spinner} {self._row_stage_text[row]}")
                 item.setForeground(QColor("#93c5fd"))
                 self._table.setItem(row, 1, item)
+
+    def _on_doc_dual_progress(
+        self,
+        session_id: str,
+        row: int,
+        ocr_done: int,
+        analysis_done: int,
+        total_pages: int,
+    ) -> None:
+        if self._running_job is None or self._running_job.session_id != session_id:
+            return
+        row_txt = tr("OCR {o}/{t} • Info {a}/{t}", o=ocr_done, a=analysis_done, t=max(1, total_pages))
+        self._row_stage_text[row] = row_txt
+        if self._active_session is not None and self._active_session.id == session_id:
+            if 0 <= row < self._table.rowCount():
+                spinner = _SPINNER_FRAMES[self._spinner_idx % len(_SPINNER_FRAMES)]
+                item = QTableWidgetItem(f"{spinner} {row_txt}")
+                item.setForeground(QColor("#93c5fd"))
+                self._table.setItem(row, 1, item)
+
+    def _on_batch_dual_progress(
+        self,
+        session_id: str,
+        ocr_done: int,
+        analysis_done: int,
+        pages_known: int,
+        files_done: int,
+        files_total: int,
+        stage: str,
+        permille: int,
+    ) -> None:
+        if self._running_job is None or self._running_job.session_id != session_id:
+            return
+        self._scan_warming_up = stage == "loading_models"
+        self._scan_permille = max(self._scan_permille, int(permille))
+        if stage == "loading_models":
+            self._scan_live_detail = tr("Loading offline AI && OCR models...")
+        else:
+            self._scan_live_detail = tr(
+                "OCR: {o}/{p} p.  •  Analyzed: {a}/{p} p.  ({fd}/{ft} files)",
+                o=ocr_done,
+                a=analysis_done,
+                p=max(1, pages_known),
+                fd=files_done,
+                ft=max(1, files_total),
+            )
+        self._sync_live_progress_widgets()
 
     def _on_file_stage_progress(
         self,

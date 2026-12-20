@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import csv
+import gc
 import hashlib
 import json
 import queue
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -19,6 +21,9 @@ from app.core.feedback_store import FeedbackLearner
 from app.core.ingestion import (
     PYMUPDF_LOCK,
     DocumentNeedsReviewError,
+    _build_digital_page_text,
+    _recognize_with_safe_fallback,
+    _render_page_rgb_safe,
     extract_pages,
     extract_single_page,
     is_supported_file,
@@ -26,7 +31,7 @@ from app.core.ingestion import (
     stream_extract_pages,
     summarize_exception,
 )
-from app.core.logo_matcher import LogoMatcher
+from app.core.logo_matcher import MATCH_DPI, LogoMatcher, decode_logo_template_bgr
 from app.core.models import (
     ActionType,
     BoundingBox,
@@ -302,6 +307,372 @@ class AnonymizerPipeline:
         all_matches: list[DetectionMatch] = [*ner_matches, *logo_matches]
         all_matches.sort(key=lambda m: (m.page_index, m.start_char))
         return DocumentAnalysis(input_path=input_path, pages=pages, matches=all_matches)
+
+    def analyze_batch_decoupled(
+        self,
+        items: list[tuple[int, Path]],
+        policy: PolicyConfig,
+        on_file_started: Optional[Callable[[int], None]] = None,
+        on_doc_progress: Optional[Callable[[int, int, int, int, str], None]] = None,
+        on_batch_progress: Optional[Callable[[int, int, int, int, int, str], None]] = None,
+        on_file_finished: Optional[Callable[[int, FileProcessResult, Optional[DocumentAnalysis], float], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        """True session-wide 3-stage decoupled assembly line across ALL files in a batch:
+
+        Stage 0 (Producer — single thread owning PyMuPDF):
+            Continuously opens PDFs/images, extracts digital pages straight to Stage 2, and
+            pre-renders scanned pages into a RAM-bounded `ocr_q` without pausing between files.
+        Stage 1 (Dedicated OCR Pool — DirectML GPU Priority #0 + CPU workers):
+            Continuously OCRs scanned pages across ALL files without waiting for NER/logos/saving,
+            pushing each completed `PageContent` straight into `analysis_q`.
+        Stage 2 (Dedicated Lagging Analysis Pool — 2 independent threads):
+            Pulls OCR'd/digital pages asynchronously behind Stage 1, runs PII/NER + sentence rules
+            + RL + optional logo matching per page (preserving per-page `error_message` isolation!),
+            and immediately finalizes & emits each document the moment its pages complete.
+
+        Callbacks:
+            on_file_started(row_idx)
+            on_doc_progress(row_idx, ocr_done, analysis_done, total_pages, fname)
+            on_batch_progress(ocr_done_total, analysis_done_total, pages_known_total, files_done, files_total, stage)
+            on_file_finished(row_idx, result, analysis_or_none, duration_sec)
+        """
+        if not items:
+            return
+        self.configure_from_policy(policy)
+
+        from app.core.sentence_splitter import split_sentences
+
+        active_logos = [t for t in policy.logo_templates if t.enabled and t.image_b64]
+        decoded_logos: list[tuple[LogoTemplate, np.ndarray]] = []
+        for t in active_logos:
+            bgr = decode_logo_template_bgr(t)
+            if bgr is not None:
+                decoded_logos.append((t, bgr))
+        want_logos = bool(decoded_logos)
+
+        total_files = len(items)
+        ocr_workers = max(1, int(self.ocr_engine.max_workers))
+        analysis_workers = 2 if want_logos else 1
+
+        if on_batch_progress is not None and (not self.ocr_engine.is_loaded or not self.pii_detector.is_loaded):
+            on_batch_progress(0, 0, total_files, 0, total_files, "loading_models")
+
+        @dataclass
+        class _DocTracker:
+            row_idx: int
+            input_path: Path
+            fname: str
+            total_pages: int
+            started_at: float
+            pages: list[Optional[PageContent]]
+            matches: list[DetectionMatch] = field(default_factory=list)
+            ocr_done: int = 0
+            analysis_done: int = 0
+            lock: threading.Lock = field(default_factory=threading.Lock)
+
+        batch_lock = threading.Lock()
+        batch_state = {
+            "ocr_done": 0,
+            "analysis_done": 0,
+            "pages_known": 0,
+            "files_done": 0,
+        }
+
+        def _notify_batch(stage: str) -> None:
+            if on_batch_progress is None:
+                return
+            with batch_lock:
+                o_d = batch_state["ocr_done"]
+                a_d = batch_state["analysis_done"]
+                p_k = max(1, batch_state["pages_known"])
+                f_d = batch_state["files_done"]
+            on_batch_progress(o_d, a_d, p_k, f_d, total_files, stage)
+
+        def _notify_doc(tr: _DocTracker) -> None:
+            if on_doc_progress is None:
+                return
+            with tr.lock:
+                od, ad, tp = tr.ocr_done, tr.analysis_done, tr.total_pages
+            on_doc_progress(tr.row_idx, od, ad, tp, tr.fname)
+
+        # Bounded queues keep RAM flat even on 500-page batches while keeping OCR 100% fed!
+        ocr_q: queue.Queue[Optional[tuple[_DocTracker, int, float, float, np.ndarray, bool]]] = queue.Queue(
+            maxsize=max(4, ocr_workers * 2)
+        )
+        analysis_q: queue.Queue[Optional[tuple[_DocTracker, PageContent, Optional[np.ndarray]]]] = queue.Queue(
+            maxsize=max(12, ocr_workers * 6)
+        )
+
+        def _is_cancelled() -> bool:
+            return cancel_check is not None and cancel_check()
+
+        def _ocr_worker_loop() -> None:
+            local_pages = 0
+            while True:
+                task = ocr_q.get()
+                if task is None:
+                    ocr_q.task_done()
+                    return
+                tr, p_idx, w_pts, h_pts, rgb_arr, is_tail = task
+                logo_rgb: Optional[np.ndarray] = None
+                try:
+                    if _is_cancelled():
+                        continue
+                    text, words, mean_conf = _recognize_with_safe_fallback(
+                        self.ocr_engine,
+                        rgb_arr,
+                        width_pts=w_pts,
+                        height_pts=h_pts,
+                        prefer_gpu_only=is_tail,
+                    )
+                    sentences = split_sentences(text, page_index=p_idx, words=words)
+                    page_obj = PageContent(
+                        page_index=p_idx,
+                        width=w_pts,
+                        height=h_pts,
+                        text=text,
+                        is_scanned=True,
+                        ocr_confidence=mean_conf,
+                        rotation=0,
+                        error_message=None,
+                        words=words,
+                        sentences=sentences,
+                    )
+                    if want_logos:
+                        logo_rgb = rgb_arr
+                except Exception as exc:
+                    page_obj = PageContent(
+                        page_index=p_idx,
+                        width=w_pts,
+                        height=h_pts,
+                        text="",
+                        is_scanned=True,
+                        ocr_confidence=0.0,
+                        rotation=0,
+                        error_message=summarize_exception(exc),
+                        words=[],
+                        sentences=[],
+                    )
+                finally:
+                    if logo_rgb is None:
+                        del rgb_arr
+                    ocr_q.task_done()
+
+                if _is_cancelled():
+                    continue
+                with tr.lock:
+                    tr.ocr_done += 1
+                with batch_lock:
+                    batch_state["ocr_done"] += 1
+                _notify_doc(tr)
+                _notify_batch("ocr")
+                analysis_q.put((tr, page_obj, logo_rgb))
+                local_pages += 1
+                if local_pages % 25 == 0:
+                    gc.collect()
+
+        def _analysis_worker_loop() -> None:
+            while True:
+                task = analysis_q.get()
+                if task is None:
+                    analysis_q.task_done()
+                    return
+                tr, page_obj, logo_rgb = task
+                try:
+                    if _is_cancelled():
+                        continue
+                    page_hits: list[DetectionMatch] = []
+                    if not page_obj.error_message:
+                        try:
+                            page_hits.extend(self._detect_page_matches(page_obj, policy=policy))
+                        except Exception as exc:
+                            page_obj.error_message = summarize_exception(exc)
+
+                    if want_logos and logo_rgb is not None and not page_obj.error_message:
+                        try:
+                            page_hits.extend(
+                                self.logo_matcher._match_decoded_on_rgb(logo_rgb, page_obj, decoded_logos)
+                            )
+                        except Exception:
+                            pass
+
+                    finished_analysis: Optional[DocumentAnalysis] = None
+                    finished_res: Optional[FileProcessResult] = None
+                    dur = 0.0
+                    with tr.lock:
+                        tr.pages[page_obj.page_index] = page_obj
+                        if page_hits:
+                            tr.matches.extend(page_hits)
+                        tr.analysis_done += 1
+                        if tr.analysis_done >= tr.total_pages:
+                            ordered_pages = [p for p in tr.pages if p is not None]
+                            tr.matches.sort(key=lambda m: (m.page_index, m.start_char))
+                            finished_analysis = DocumentAnalysis(
+                                input_path=tr.input_path,
+                                pages=ordered_pages,
+                                matches=list(tr.matches),
+                            )
+                            finished_res = FileProcessResult(input_path=str(tr.input_path), status="processing")
+                            self._populate_result_counts(finished_res, finished_analysis, policy)
+                            finished_res.status = (
+                                "needs_review" if finished_res.review_reasons else "ready_for_review"
+                            )
+                            dur = round(time.perf_counter() - tr.started_at, 3)
+
+                    with batch_lock:
+                        batch_state["analysis_done"] += 1
+                        if finished_res is not None:
+                            batch_state["files_done"] += 1
+
+                    _notify_doc(tr)
+                    _notify_batch("detect")
+
+                    if finished_res is not None and on_file_finished is not None and not _is_cancelled():
+                        on_file_finished(tr.row_idx, finished_res, finished_analysis, dur)
+                finally:
+                    del logo_rgb
+                    analysis_q.task_done()
+
+        # Start independent Stage 1 (OCR) and Stage 2 (Lagging Analysis) thread pools!
+        ocr_pool = ThreadPoolExecutor(max_workers=ocr_workers, thread_name_prefix="ocr-stage")
+        analysis_pool = ThreadPoolExecutor(max_workers=analysis_workers, thread_name_prefix="analysis-stage")
+        ocr_futs = [ocr_pool.submit(_ocr_worker_loop) for _ in range(ocr_workers)]
+        analysis_futs = [analysis_pool.submit(_analysis_worker_loop) for _ in range(analysis_workers)]
+
+        try:
+            # Stage 0: Producer streams continuously through ALL files without waiting for Stage 1 or Stage 2!
+            for file_pos, (row_idx, fpath) in enumerate(items):
+                if _is_cancelled():
+                    break
+                if on_file_started is not None:
+                    on_file_started(row_idx)
+                t_file0 = time.perf_counter()
+                try:
+                    doc = open_as_pdf_document(fpath)
+                except DocumentNeedsReviewError as exc:
+                    res = FileProcessResult(
+                        input_path=str(fpath),
+                        status="needs_review",
+                        review_reasons=[summarize_exception(exc)],
+                    )
+                    with batch_lock:
+                        batch_state["files_done"] += 1
+                    if on_file_finished is not None:
+                        on_file_finished(row_idx, res, None, round(time.perf_counter() - t_file0, 3))
+                    _notify_batch("detect")
+                    continue
+                except Exception as exc:
+                    res = FileProcessResult(
+                        input_path=str(fpath),
+                        status="error",
+                        error_message=summarize_exception(exc),
+                    )
+                    with batch_lock:
+                        batch_state["files_done"] += 1
+                    if on_file_finished is not None:
+                        on_file_finished(row_idx, res, None, round(time.perf_counter() - t_file0, 3))
+                    _notify_batch("detect")
+                    continue
+
+                try:
+                    with PYMUPDF_LOCK:
+                        total_pages = doc.page_count
+                    tr = _DocTracker(
+                        row_idx=row_idx,
+                        input_path=fpath,
+                        fname=fpath.name,
+                        total_pages=total_pages,
+                        started_at=t_file0,
+                        pages=[None] * total_pages,
+                    )
+                    with batch_lock:
+                        batch_state["pages_known"] += total_pages
+                    _notify_doc(tr)
+
+                    is_last_file = file_pos == total_files - 1
+                    for page_idx in range(total_pages):
+                        if _is_cancelled():
+                            break
+                        width_pts, height_pts = 595.0, 842.0
+                        try:
+                            digital_page: Optional[PageContent] = None
+                            rgb_arr: Optional[np.ndarray] = None
+                            digital_logo_rgb: Optional[np.ndarray] = None
+                            with PYMUPDF_LOCK:
+                                page = doc[page_idx]
+                                rect = page.rect
+                                width_pts, height_pts = float(rect.width), float(rect.height)
+                                digital_words = page.get_text("words", sort=True)
+                                joined_preview = "".join(w[4] for w in digital_words)
+                                has_garbled = joined_preview.count("\ufffd") > max(3, len(joined_preview) * 0.05)
+                                if len(joined_preview.strip()) >= 15 and not has_garbled:
+                                    text, words = _build_digital_page_text(digital_words)
+                                    sentences = split_sentences(text, page_index=page_idx, words=words)
+                                    digital_page = PageContent(
+                                        page_index=page_idx,
+                                        width=width_pts,
+                                        height=height_pts,
+                                        text=text,
+                                        is_scanned=False,
+                                        ocr_confidence=1.0,
+                                        rotation=0,
+                                        error_message=None,
+                                        words=words,
+                                        sentences=sentences,
+                                    )
+                                    if want_logos:
+                                        digital_logo_rgb = _render_page_rgb_safe(page, dpi=MATCH_DPI)
+                                else:
+                                    rgb_arr = _render_page_rgb_safe(page, dpi=policy.ocr_dpi)
+
+                            if digital_page is not None:
+                                with tr.lock:
+                                    tr.ocr_done += 1
+                                with batch_lock:
+                                    batch_state["ocr_done"] += 1
+                                _notify_doc(tr)
+                                _notify_batch("ocr")
+                                analysis_q.put((tr, digital_page, digital_logo_rgb))
+                            else:
+                                assert rgb_arr is not None
+                                is_tail = is_last_file and (page_idx >= total_pages - 1) and (total_pages >= 2 or total_files >= 2)
+                                ocr_q.put((tr, page_idx, width_pts, height_pts, rgb_arr, is_tail))
+                        except Exception as exc:
+                            err_page = PageContent(
+                                page_index=page_idx,
+                                width=width_pts,
+                                height=height_pts,
+                                text="",
+                                is_scanned=True,
+                                ocr_confidence=0.0,
+                                rotation=0,
+                                error_message=summarize_exception(exc),
+                                words=[],
+                                sentences=[],
+                            )
+                            with tr.lock:
+                                tr.ocr_done += 1
+                            with batch_lock:
+                                batch_state["ocr_done"] += 1
+                            _notify_doc(tr)
+                            analysis_q.put((tr, err_page, None))
+                finally:
+                    with PYMUPDF_LOCK:
+                        doc.close()
+        finally:
+            # Drain Stage 1 (OCR) cleanly first, then signal Stage 2 (Analysis) to drain & finish!
+            for _ in range(ocr_workers):
+                ocr_q.put(None)
+            for fut in ocr_futs:
+                fut.result()
+            ocr_pool.shutdown(wait=True)
+
+            for _ in range(analysis_workers):
+                analysis_q.put(None)
+            for fut in analysis_futs:
+                fut.result()
+            analysis_pool.shutdown(wait=True)
 
     def reanalyze_cached_analysis(
         self,
