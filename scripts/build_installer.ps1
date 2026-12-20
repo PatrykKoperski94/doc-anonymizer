@@ -1,13 +1,17 @@
 ﻿<#
 .SYNOPSIS
-    Build a 100% offline, zero-download double-click Windows installer for Doc Anonymizer v1.0.0.
+    Build a 100% offline, zero-download Portable ZIP for Doc Anonymizer v1.0.0 (zero unsigned EXEs).
 .DESCRIPTION
     1. Verifies vendored offline EN/PL models in .\models\ (SHA-256 checksums).
-    2. Assembles a self-contained portable runtime bundle in dist\DocAnonymizer\ with a native
-       Windows GUI launcher (DocAnonymizer.exe) compiled via csc.exe (zero PyInstaller/UPX AV flags).
-    3. Compiles installer\auto_ocr_anonymizer.iss into dist\installer\DocAnonymizer-Setup-1.0.0.exe
-       using Inno Setup 6 (if installed).
+    2. Assembles a self-contained portable runtime bundle in dist\DocAnonymizer\ using ONLY
+       digitally signed upstream binaries (Python Software Foundation pythonw.exe + Qt + ONNX)
+       and a plain-text "Start Doc Anonymizer.bat" launcher (zero unsigned EXEs -> zero AV flags).
+    3. Smoke-tests the bundle completely offline and packages dist\installer\DocAnonymizer-Portable-1.0.0-win64.zip.
 #>
+
+param(
+    [switch]$BuildSetupExe
+)
 
 $ErrorActionPreference = "Stop"
 $env:PYTHONPATH = ""
@@ -15,13 +19,9 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
 
 $PythonExe = Join-Path $RepoRoot ".venv\Scripts\python.exe"
-$CscExe = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 if (-not (Test-Path $PythonExe)) {
     throw "Virtual environment not found at $PythonExe."
-}
-if (-not (Test-Path $CscExe)) {
-    throw ".NET Framework C# compiler not found at $CscExe."
 }
 
 # 1. Verify vendored offline models
@@ -44,13 +44,9 @@ if (Test-Path $DistRoot) {
 }
 New-Item -ItemType Directory -Path $DistRoot -Force | Out-Null
 
-# 2a. Compile native Windows GUI launcher with embedded Redacted Page & Shield icon
-$LauncherSrc = Join-Path $RepoRoot "installer\launcher.cs"
-$IconPath = Join-Path $RepoRoot "assets\app_icon.ico"
-$LauncherExe = Join-Path $DistRoot "DocAnonymizer.exe"
-& $CscExe /nologo /optimize+ /target:winexe /platform:x64 /win32icon:"$IconPath" /r:System.Windows.Forms.dll /out:"$LauncherExe" "$LauncherSrc"
-if ($LASTEXITCODE -ne 0) { throw "Failed to compile DocAnonymizer.exe launcher." }
-Write-Host "  Compiled native launcher: $LauncherExe"
+# 2a. Copy plain-text launcher (calls Python Software Foundation-signed runtime\pythonw.exe — zero unsigned EXEs!)
+Copy-Item (Join-Path $RepoRoot "installer\Start Doc Anonymizer.bat") (Join-Path $DistRoot "Start Doc Anonymizer.bat") -Force
+Write-Host "  Added launcher: Start Doc Anonymizer.bat (uses signed runtime\pythonw.exe)"
 
 # 2b. Locate base CPython 3.12 runtime directory from .venv
 $BasePythonDir = (& $PythonExe -c "import sys; print(sys.base_prefix)").Trim()
@@ -141,36 +137,44 @@ if ($LASTEXITCODE -ne 0) {
     throw "Standalone bundle smoke test failed!"
 }
 
-# Clear test env vars & remove __pycache__ generated during smoke test before Inno Setup
+# Clear test env vars & remove __pycache__ / unused Qt dev exes before packaging
 $env:PYTHONHOME = $null
 $env:PYTHONPATH = $null
 $env:QT_QPA_PLATFORM = $null
 $env:AUTO_ANONYMIZER_APP_ROOT = $null
 Get-ChildItem $DistRoot -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+foreach ($unused in @("runtime\Lib\venv", "site-packages\PySide6\balsam.exe", "site-packages\PySide6\balsamui.exe", "site-packages\PySide6\qsb.exe", "site-packages\PySide6\rcc.exe", "site-packages\PySide6\svgtoqml.exe", "site-packages\PySide6\uic.exe")) {
+    $up = Join-Path $DistRoot $unused
+    if (Test-Path $up) { Remove-Item -Recurse -Force $up -ErrorAction SilentlyContinue }
+}
 
-# 4. Compile Inno Setup offline installer if ISCC.exe is installed
-Write-Host "[4/4] Looking for Inno Setup 6 (ISCC.exe)..."
-$IsccCandidates = @(
-    (Get-Command "iscc.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
-    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-    "C:\Program Files\Inno Setup 6\ISCC.exe",
-    (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
-) | Where-Object { $_ -and (Test-Path $_) }
+# Verify ZERO unsigned .exe files exist anywhere in the portable bundle
+$UnsignedExes = Get-ChildItem $DistRoot -Recurse -Filter "*.exe" | Where-Object {
+    (Get-AuthenticodeSignature $_.FullName).Status -ne "Valid"
+}
+if ($UnsignedExes) {
+    throw "Unsigned .exe found in portable bundle: $($UnsignedExes.FullName -join ', ')"
+}
+Write-Host "  Signature audit passed: 0 unsigned .exe files in bundle."
 
-if ($IsccCandidates.Count -gt 0) {
-    $Iscc = $IsccCandidates[0]
-    Write-Host "Compiling offline Windows installer with $Iscc..."
-    & $Iscc (Join-Path $RepoRoot "installer\auto_ocr_anonymizer.iss")
-    if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed." }
-    $InstallerFile = Join-Path $RepoRoot "dist\installer\DocAnonymizer-Setup-1.0.0.exe"
-    if (Test-Path $InstallerFile) {
-        $InstMB = [math]::Round((Get-Item $InstallerFile).Length / 1MB, 1)
-        Write-Host "SUCCESS! Offline Windows Setup installer created: $InstallerFile ($InstMB MB)"
+# 4. Package zero-unsigned-EXE Portable ZIP
+Write-Host "[4/4] Packaging Portable ZIP archive..."
+$PortableZip = Join-Path $RepoRoot "dist\installer\DocAnonymizer-Portable-1.0.0-win64.zip"
+& $PythonExe -c "import zipfile; from pathlib import Path; src = Path(r'$DistRoot'); out = Path(r'$PortableZip'); out.parent.mkdir(parents=True, exist_ok=True); zf = zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6); [zf.write(p, Path('DocAnonymizer') / p.relative_to(src)) for p in src.rglob('*') if p.is_file() and '__pycache__' not in p.parts]; zf.close(); print(f'Portable ZIP ready: {out} ({out.stat().st_size / 1048576:.1f} MB)')"
+if ($LASTEXITCODE -ne 0) { throw "Failed to create Portable ZIP." }
+
+if ($BuildSetupExe) {
+    $IsccCandidates = @(
+        (Get-Command "iscc.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        "C:\Program Files\Inno Setup 6\ISCC.exe",
+        (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
+    ) | Where-Object { $_ -and (Test-Path $_) }
+
+    if ($IsccCandidates.Count -gt 0) {
+        $Iscc = $IsccCandidates[0]
+        Write-Host "Compiling Windows Setup installer with $Iscc..."
+        & $Iscc (Join-Path $RepoRoot "installer\auto_ocr_anonymizer.iss")
+        if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed." }
     }
-} else {
-    Write-Warning "Inno Setup 6 (ISCC.exe) was not found."
-    Write-Host "Your standalone offline folder bundle is ready in: $DistRoot"
-    Write-Host "To compile the single double-click Setup .exe, install Inno Setup 6:"
-    Write-Host "    winget install JRSoftware.InnoSetup"
-    Write-Host "Then re-run: powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1"
 }

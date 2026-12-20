@@ -6,16 +6,16 @@ Available in **Polish (default)** and **English** (switchable live in **⚙ Sett
 
 ---
 
-## Download (Windows 10/11, 64-bit — Zero Runtime Downloads)
+## Download (Windows 10/11, 64-bit — Zero Installation, Zero Runtime Downloads)
 
-Open the **[Releases](../../releases/latest)** page and choose one of the two offline builds:
+Open the **[Releases](../../releases/latest)** page and download:
 
-1. **Portable Version (No Installation Required):** `DocAnonymizer-Portable-1.0.0-win64.zip`
-   - Download → Right-click → **Extract All...** → Double-click `DocAnonymizer\DocAnonymizer.exe`.
-2. **Windows Setup Installer (Start Menu + Desktop Shortcut):** `DocAnonymizer-Setup-1.0.0.exe`
-   - Double-click and follow the Polish/English wizard (installs without admin rights).
+- **`DocAnonymizer-Portable-1.0.0-win64.zip`**
+  1. Download the `.zip` file.
+  2. Right-click → **Extract All...** (Wyodrębnij wszystkie...).
+  3. Open the `DocAnonymizer` folder and double-click **`Start Doc Anonymizer.bat`**.
 
-Both builds include the full isolated Python runtime and all offline EN/PL OCR, NER, and semantic models — nothing is ever downloaded or sent over the internet.
+All included executables (`pythonw.exe` and Qt/ONNX libraries) are official digitally signed upstream binaries (zero custom unsigned `.exe` files). Everything runs 100% offline — nothing is ever downloaded or sent over the internet.
 
 ---
 
