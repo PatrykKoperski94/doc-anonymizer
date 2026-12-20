@@ -21,12 +21,28 @@ def load_default_policy() -> PolicyConfig:
 
 
 def load_policy(path: Optional[Path] = None) -> PolicyConfig:
-    """Load user policy if present, falling back cleanly to defaults if corrupt."""
+    """Load user policy if present, migrating legacy v1 policies once and falling back cleanly if corrupt."""
     target = path or get_user_policy_path()
     if target.exists():
         try:
-            data = json.loads(target.read_text(encoding="utf-8"))
-            return PolicyConfig.model_validate(data)
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            raw_ver = int(raw.get("policy_version", 1)) if isinstance(raw, dict) else 1
+            policy = PolicyConfig.model_validate(raw)
+            if raw_ver < 2:
+                # v2 migration: keep dates visible by default and split out street addresses & UK postcodes
+                ents = [e for e in policy.enabled_pii_entities if e != "DATE_TIME"]
+                if "LOCATION" in ents:
+                    if "STREET_ADDRESS" not in ents:
+                        ents.append("STREET_ADDRESS")
+                    if "UK_POSTCODE" not in ents:
+                        ents.append("UK_POSTCODE")
+                policy.enabled_pii_entities = ents
+                policy.policy_version = 2
+                try:
+                    save_policy(policy, target)
+                except OSError:
+                    pass
+            return policy
         except Exception:
             return load_default_policy()
     return load_default_policy()

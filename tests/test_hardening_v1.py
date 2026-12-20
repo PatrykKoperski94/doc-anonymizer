@@ -149,3 +149,52 @@ def test_v1_enhanced_recognizers_addresses_postcodes_and_date_noise() -> None:
     # Generic frequency/schedule words must NOT be falsely flagged as DATE_TIME
     for noise in ("Annual", "Quarterly", "schedule", "business hours"):
         assert not any(m.entity_type == "DATE_TIME" and noise.lower() in sample[m.start_char:m.end_char].lower() for m in matches)
+
+
+def test_dates_excluded_by_default_and_toggleable_plus_v2_migration(tmp_path: Path) -> None:
+    from app.core.models import DEFAULT_PII_ENTITIES
+    from app.core.policy_store import load_default_policy, load_policy
+
+    # 1. Fresh default policy excludes DATE_TIME and includes STREET_ADDRESS + UK_POSTCODE
+    assert "DATE_TIME" not in DEFAULT_PII_ENTITIES
+    assert "STREET_ADDRESS" in DEFAULT_PII_ENTITIES
+    assert "UK_POSTCODE" in DEFAULT_PII_ENTITIES
+    default_pol = load_default_policy()
+    assert "DATE_TIME" not in default_pol.enabled_pii_entities
+
+    det = PiiDetector()
+    sample = "Invoice dated May 14, 2026 (14.05.2026) for Jan Kowalski, email jan@demo.pl."
+    default_hits = det.analyze_text(sample, default_pol)
+    assert not any(m.entity_type == "DATE_TIME" for m in default_hits)
+    assert any(m.entity_type == "EMAIL_ADDRESS" for m in default_hits)
+
+    # 2. Explicitly enabling DATE_TIME detects dates cleanly
+    pol_with_dates = default_pol.model_copy(deep=True)
+    pol_with_dates.enabled_pii_entities.append("DATE_TIME")
+    date_hits = det.analyze_text(sample, pol_with_dates)
+    assert any(m.entity_type == "DATE_TIME" for m in date_hits)
+
+    # 3. Empty enabled_pii_entities produces zero detections (no fallback to all entities)
+    empty_pol = default_pol.model_copy(deep=True)
+    empty_pol.enabled_pii_entities = []
+    assert det.analyze_text(sample, empty_pol) == []
+
+    # 4. Legacy v1 policy.json migrates DATE_TIME out once, while explicit v2 opt-in is respected
+    legacy_path = tmp_path / "legacy_policy.json"
+    legacy_path.write_text(
+        '{"languages":["en","pl"],"default_pii_enabled":true,"enabled_pii_entities":["PERSON","LOCATION","DATE_TIME"]}',
+        encoding="utf-8",
+    )
+    migrated = load_policy(legacy_path)
+    assert migrated.policy_version == 2
+    assert "DATE_TIME" not in migrated.enabled_pii_entities
+    assert "STREET_ADDRESS" in migrated.enabled_pii_entities
+    assert "UK_POSTCODE" in migrated.enabled_pii_entities
+
+    # Re-enabling DATE_TIME on v2 persists cleanly
+    migrated.enabled_pii_entities.append("DATE_TIME")
+    from app.core.policy_store import save_policy
+
+    save_policy(migrated, legacy_path)
+    reloaded = load_policy(legacy_path)
+    assert "DATE_TIME" in reloaded.enabled_pii_entities

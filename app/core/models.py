@@ -112,24 +112,26 @@ DEFAULT_PII_ENTITIES: list[str] = [
     "PERSON",
     "EMAIL_ADDRESS",
     "PHONE_NUMBER",
+    "STREET_ADDRESS",
+    "LOCATION",
+    "ORGANIZATION",
     "CREDIT_CARD",
     "IBAN_CODE",
+    "IP_ADDRESS",
     "PL_PESEL",
     "PL_NIP",
     "PL_REGON",
     "PL_ID_CARD",
     "PL_POSTAL_CODE",
-    "LOCATION",
-    "ORGANIZATION",
-    "DATE_TIME",
-    "IP_ADDRESS",
     "US_SSN",
+    "UK_POSTCODE",
 ]
 
 
 class PolicyConfig(BaseModel):
     """Complete anonymization configuration persisted as policy.json."""
 
+    policy_version: int = 2
     languages: list[str] = Field(default_factory=lambda: ["en", "pl"])
     default_pii_enabled: bool = True
     enabled_pii_entities: list[str] = Field(default_factory=lambda: list(DEFAULT_PII_ENTITIES))

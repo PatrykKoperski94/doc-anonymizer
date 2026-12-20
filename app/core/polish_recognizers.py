@@ -442,7 +442,7 @@ class StreetAddressRecognizer(PatternRecognizer):
             ),
         ]
         super().__init__(
-            supported_entity="LOCATION",
+            supported_entity="STREET_ADDRESS",
             supported_language=supported_language,
             patterns=patterns,
             context=["adres", "address", "zam.", "zamieszkania", "property", "home", "office", "doręczeń", "lokal"],
@@ -462,7 +462,7 @@ class UkPostcodeRecognizer(PatternRecognizer):
             )
         ]
         super().__init__(
-            supported_entity="LOCATION",
+            supported_entity="UK_POSTCODE",
             supported_language=supported_language,
             patterns=patterns,
             context=["postcode", "london", "uk", "united kingdom", "address", "street", "road", "flat"],

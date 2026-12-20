@@ -238,7 +238,7 @@ class PiiDetector:
         page_index: int = 0,
     ) -> list[DetectionMatch]:
         """Analyze raw text using sentence-level EN/PL language routing (zero cross-language NER noise)."""
-        if not policy.default_pii_enabled or not text.strip():
+        if not policy.default_pii_enabled or not policy.enabled_pii_entities or not text.strip():
             return []
 
         self._ensure_loaded()
@@ -246,7 +246,7 @@ class PiiDetector:
 
         from app.core.sentence_splitter import split_sentences
 
-        entities = list(policy.enabled_pii_entities) if policy.enabled_pii_entities else None
+        entities = list(policy.enabled_pii_entities)
         raw_hits: list[DetectionMatch] = []
 
         # Route each sentence/line-block to the matching EN or PL NER model so English NER

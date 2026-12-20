@@ -42,17 +42,31 @@ from app.ui.theme import enable_dialog_maximize, style_clean_table
 # Language-native PII grouping (notice doubled '&&' so Qt renders literal '&' instead of underscores!)
 _PII_SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
     (
-        "General — All Documents",
+        "People && Contact Details",
         [
             ("PERSON", "People && Names"),
             ("EMAIL_ADDRESS", "Email Addresses"),
             ("PHONE_NUMBER", "Phone Numbers"),
-            ("IBAN_CODE", "Bank Accounts (IBAN)"),
+            ("STREET_ADDRESS", "Street Addresses"),
+            ("LOCATION", "Cities, Countries && Regions"),
+            ("ORGANIZATION", "Companies && Organizations"),
+        ],
+    ),
+    (
+        "Financial && Online Details",
+        [
+            ("IBAN_CODE", "Bank Accounts (IBAN / NRB)"),
             ("CREDIT_CARD", "Credit Card Numbers"),
-            ("LOCATION", "Locations && Cities"),
-            ("ORGANIZATION", "Organizations && Companies"),
-            ("DATE_TIME", "Dates && Times"),
             ("IP_ADDRESS", "IP Addresses"),
+            ("URL", "Website Links (URLs)"),
+        ],
+    ),
+    (
+        "Optional — Kept Visible by Default",
+        [
+            ("DATE_TIME", "Dates && Times"),
+            ("NRP", "Nationalities, Religions && Groups"),
+            ("MEDICAL_LICENSE", "Medical License Numbers"),
         ],
     ),
     (
@@ -69,6 +83,10 @@ _PII_SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
         "English — US / UK Documents",
         [
             ("US_SSN", "Social Security Number (US SSN)"),
+            ("UK_POSTCODE", "UK Postcodes"),
+            ("US_PASSPORT", "US Passport Numbers"),
+            ("US_DRIVER_LICENSE", "US Driver's License"),
+            ("UK_NHS", "UK NHS Number"),
         ],
     ),
 ]
@@ -141,10 +159,17 @@ class DefaultPiiPage(QWidget):
             )
         )
 
+        top_controls = QHBoxLayout()
         self._chk_master = QCheckBox(tr("Automatically detect personal information"))
         self._chk_master.setStyleSheet("font-weight: 600; font-size: 14px;")
         self._chk_master.toggled.connect(self._emit_update)
-        outer.addWidget(self._chk_master)
+        top_controls.addWidget(self._chk_master)
+        top_controls.addStretch(1)
+        self._btn_reset_defaults = QPushButton(tr("Reset to Defaults"))
+        self._btn_reset_defaults.setToolTip(tr("Restore recommended categories (keeps dates visible by default)"))
+        self._btn_reset_defaults.clicked.connect(self._reset_categories_to_defaults)
+        top_controls.addWidget(self._btn_reset_defaults)
+        outer.addLayout(top_controls)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -226,6 +251,15 @@ class DefaultPiiPage(QWidget):
     def _emit_update(self) -> None:
         self._policy.default_pii_enabled = self._chk_master.isChecked()
         self._policy.enabled_pii_entities = [e for e, cb in self._checks.items() if cb.isChecked()]
+        save_policy(self._policy)
+        self.policy_changed.emit(self._policy)
+
+    def _reset_categories_to_defaults(self) -> None:
+        defaults = load_default_policy()
+        self._policy.default_pii_enabled = True
+        self._policy.enabled_pii_entities = list(defaults.enabled_pii_entities)
+        self._policy.pii_confidence_threshold = defaults.pii_confidence_threshold
+        self.sync_from_policy(self._policy)
         save_policy(self._policy)
         self.policy_changed.emit(self._policy)
 

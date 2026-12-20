@@ -786,6 +786,26 @@ PL_TRANSLATIONS: dict[str, str] = {
     "Running OCR on rotated page {p}...": "Rozpoznawanie tekstu (OCR) na obróconej stronie {p}...",
     "Detecting sensitive data on page {p}...": "Wykrywanie wrażliwych danych na stronie {p}...",
     "Finished page {p}.": "Zakończono stronę {p}.",
+
+    # --- Expanded Personal Information Categories (Dates Visible by Default) ---
+    "People && Contact Details": "Osoby i dane kontaktowe",
+    "Street Addresses": "Adresy ulic",
+    "Cities, Countries && Regions": "Miasta, kraje i regiony",
+    "Companies && Organizations": "Firmy i organizacje",
+    "Financial && Online Details": "Dane finansowe i sieciowe",
+    "Bank Accounts (IBAN / NRB)": "Konta bankowe (IBAN / NRB)",
+    "Website Links (URLs)": "Linki i adresy stron (URL)",
+    "Optional — Kept Visible by Default": "Opcjonalne — domyślnie pozostawiane widoczne",
+    "Nationalities, Religions && Groups": "Narodowość, wyznanie i przynależność",
+    "Medical License Numbers": "Numery praw wykonywania zawodu medycznego",
+    "UK Postcodes": "Kody pocztowe UK",
+    "US Passport Numbers": "Numery paszportu USA",
+    "US Driver's License": "Prawo jazdy USA",
+    "UK NHS Number": "Numer NHS (UK)",
+    "Reset to Defaults": "Przywróć domyślne",
+    "Restore recommended categories (keeps dates visible by default)": (
+        "Przywróć zalecane kategorie (daty pozostają domyślnie widoczne)"
+    ),
     (
         "<b>How to review a document:</b><br>"
         "• <b>Click</b> any highlight to select it and show its corner resize handles.<br>"
