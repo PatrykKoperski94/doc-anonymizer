@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Optional
@@ -25,6 +26,7 @@ from app.core.models import (
 # Normalized DPI for visual template matching (fast & crisp across digital PDFs and scans).
 MATCH_DPI = 150
 _DEFAULT_SCALES: tuple[float, ...] = (0.55, 0.65, 0.75, 0.85, 0.93, 1.0, 1.08, 1.18, 1.32, 1.50)
+_OPENCL_LOCK = threading.Lock()
 
 
 def pil_image_to_logo_template(
@@ -165,11 +167,12 @@ class LogoMatcher:
             return False
 
     def _match_template_fast(self, page_img: np.ndarray, scaled_tmpl: np.ndarray) -> np.ndarray:
-        """Run TM_CCOEFF_NORMED on OpenCL GPU (cv2.UMat) when enabled, with seamless CPU fallback."""
+        """Run TM_CCOEFF_NORMED on OpenCL GPU (cv2.UMat) when enabled, serialized for Windows iGPU driver safety."""
         if self._can_use_opencl():
             try:
-                res_u = cv2.matchTemplate(cv2.UMat(page_img), cv2.UMat(scaled_tmpl), cv2.TM_CCOEFF_NORMED)
-                return res_u.get()
+                with _OPENCL_LOCK:
+                    res_u = cv2.matchTemplate(cv2.UMat(page_img), cv2.UMat(scaled_tmpl), cv2.TM_CCOEFF_NORMED)
+                    return res_u.get()
             except Exception:
                 self._opencl_failed = True
         return cv2.matchTemplate(page_img, scaled_tmpl, cv2.TM_CCOEFF_NORMED)

@@ -210,3 +210,54 @@ def test_per_page_error_isolation_and_safe_retry_recovery(tmp_path, monkeypatch)
     assert any(m.page_index == 1 for m in analysis.matches)
 
 
+def test_long_filename_does_not_resize_window_and_crash_logger_writes_report(tmp_path, monkeypatch) -> None:
+    """Super-long filenames must elide cleanly without widening MainWindow; crash logger writes hidden reports."""
+    monkeypatch.setenv("AUTO_ANONYMIZER_DATA_DIR", str(tmp_path / "user_data"))
+    from app.core.crash_reporter import get_crashes_dir, record_breadcrumb, write_crash_report
+    from app.core.i18n import set_language
+    from app.ui.main_window import QueuedScanJob
+
+    set_language("en")
+    app = QApplication.instance() or QApplication([])
+    store = SessionStore(sessions_dir=tmp_path / "sessions")
+    sess = store.create_session(name="A" * 160)
+    win = MainWindow(session_store=store)
+    try:
+        win.resize(1240, 780)
+        win.show()
+        app.processEvents()
+        initial_w = win.width()
+
+        win._open_session_by_id(sess.id)
+        win._running_job = QueuedScanJob(session_id=sess.id, session_name=sess.name)
+        long_fname = "2026_12_20_" + ("Super_Long_Confidential_Document_Name_" * 5) + ".pdf"
+        win._scan_live_detail = win._friendly_banner_stage("ocr", 3, 10, long_fname)
+        win._scan_started_at = time.perf_counter()
+        win._scan_permille = 450
+        win._sync_live_progress_widgets()
+        app.processEvents()
+
+        # Window must NOT have widened beyond its initial width!
+        assert win.width() <= initial_w + 2
+        assert win._bg_progress.objectName() == "compactProgress"
+        assert win._progress.objectName() == "compactProgress"
+    finally:
+        win._running_job = None
+        win.close()
+        app.processEvents()
+
+    # Verify hidden crash reporter writes structured report with breadcrumbs & zero popups
+    record_breadcrumb("test_stage", page=2, mode="cpu")
+    try:
+        raise ValueError("Synthetic test crash for diagnostics")
+    except ValueError as exc:
+        report = write_crash_report("unit_test", type(exc), exc, exc.__traceback__)
+    assert report is not None and report.exists()
+    assert report.parent == get_crashes_dir()
+    content = report.read_text(encoding="utf-8")
+    assert "Synthetic test crash for diagnostics" in content
+    assert "test_stage" in content
+    assert "DOC ANONYMIZER CRASH REPORT" in content
+
+
+

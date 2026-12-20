@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import ctypes
-import faulthandler
 import sys
-import traceback
 
 # Must run before any HuggingFace / FastEmbed / ONNX imports.
+from app.core.crash_reporter import install_crash_logging
 from app.core.i18n import load_language_preference
-from app.core.paths import enforce_offline_env, get_assets_dir, get_user_data_dir
+from app.core.paths import enforce_offline_env, get_assets_dir
 
 enforce_offline_env()
 
@@ -22,29 +21,7 @@ from app.ui.theme import apply_app_theme
 
 
 def _install_crash_logging() -> None:
-    log_path = get_user_data_dir() / "crash.log"
-    try:
-        crash_fp = log_path.open("a", encoding="utf-8")
-        faulthandler.enable(file=crash_fp)
-    except OSError:
-        crash_fp = None
-
-    def _excepthook(exc_type, exc_val, exc_tb) -> None:
-        text = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
-        if sys.stderr is not None:
-            try:
-                sys.stderr.write(text)
-                sys.stderr.flush()
-            except OSError:
-                pass
-        if crash_fp is not None:
-            try:
-                crash_fp.write(text + "\n")
-                crash_fp.flush()
-            except OSError:
-                pass
-
-    sys.excepthook = _excepthook
+    install_crash_logging()
 
 
 def _set_windows_app_id() -> None:

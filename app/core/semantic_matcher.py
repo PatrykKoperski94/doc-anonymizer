@@ -56,20 +56,8 @@ class SemanticMatcher:
             )
         from fastembed import TextEmbedding
 
-        from app.core.ocr_engine import has_directml_support
-
-        if self._use_gpu and has_directml_support():
-            try:
-                self._model = TextEmbedding(
-                    model_name=self.model_name,
-                    cache_dir=str(self.cache_dir),
-                    local_files_only=True,
-                    providers=["DmlExecutionProvider", "CPUExecutionProvider"],
-                )
-                return
-            except Exception:
-                pass
-
+        # Keep MiniLM embeddings on CPUExecutionProvider (already <50ms/page) so Intel iGPU DirectML
+        # drivers never encounter dynamic sequence-length shader crashes.
         self._model = TextEmbedding(
             model_name=self.model_name,
             cache_dir=str(self.cache_dir),

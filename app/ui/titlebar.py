@@ -7,12 +7,13 @@ import sys
 from typing import Optional
 
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt
-from PySide6.QtGui import QIcon, QMouseEvent, QPixmap
+from PySide6.QtGui import QFontMetrics, QIcon, QMouseEvent, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QWidget,
 )
 
@@ -77,15 +78,15 @@ class CustomTitleBar(QFrame):
         self._lbl_brand.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         lay.addWidget(self._lbl_brand)
 
-        lay.addStretch(1)
-
-        # Center: subtle current context (active session or dialog title — Discord style)
+        # Center: subtle current context (active session or dialog title — elided so long names never stretch window!)
+        self._full_center_title = center_title
         self._lbl_center = QLabel(center_title)
         self._lbl_center.setStyleSheet("color: #e2e8f0; font-size: 12px; font-weight: 600;")
+        self._lbl_center.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_center.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._lbl_center.setMinimumWidth(0)
         self._lbl_center.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        lay.addWidget(self._lbl_center)
-
-        lay.addStretch(1)
+        lay.addWidget(self._lbl_center, 1)
 
         # Right: sleek flat uniform 46x36 window control buttons with crisp pixel-matched icons
         ctrl_lay = QHBoxLayout()
@@ -135,7 +136,18 @@ class CustomTitleBar(QFrame):
         self._win.installEventFilter(self)
 
     def set_center_title(self, text: str) -> None:
-        self._lbl_center.setText(text)
+        self._full_center_title = text
+        self._update_elided_center_title()
+
+    def _update_elided_center_title(self) -> None:
+        avail = max(120, self._lbl_center.width() - 8)
+        fm = QFontMetrics(self._lbl_center.font())
+        elided = fm.elidedText(self._full_center_title, Qt.TextElideMode.ElideMiddle, avail)
+        self._lbl_center.setText(elided)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._update_elided_center_title()
 
     def _toggle_maximize(self) -> None:
         if self._win.isMaximized():

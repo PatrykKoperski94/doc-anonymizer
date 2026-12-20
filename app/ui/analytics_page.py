@@ -374,12 +374,16 @@ class AdvancedAnalyticsDialog(QDialog):
         col.addWidget(sub)
         hdr.addLayout(col, 1)
 
+        btn_crashes = QPushButton(tr("Crash Logs"))
+        btn_crashes.setToolTip(tr("Open the hidden local folder containing diagnostic crash reports"))
         btn_csv = QPushButton(tr("Export CSV..."))
         btn_json = QPushButton(tr("Export JSON..."))
         btn_reset = QPushButton(tr("Reset Data"))
+        btn_crashes.clicked.connect(self._open_crash_logs_folder)
         btn_csv.clicked.connect(self._export_csv)
         btn_json.clicked.connect(self._export_json)
         btn_reset.clicked.connect(self._reset_data)
+        hdr.addWidget(btn_crashes)
         hdr.addWidget(btn_csv)
         hdr.addWidget(btn_json)
         hdr.addWidget(btn_reset)
@@ -574,6 +578,14 @@ class AdvancedAnalyticsDialog(QDialog):
             self._events_table.setItem(idx, 8, QTableWidgetItem(f"{ev.scan_duration_sec:.2f}" if ev.scan_duration_sec else "—"))
             self._events_table.setItem(idx, 9, QTableWidgetItem(f"{ev.review_duration_sec:.1f}" if ev.review_duration_sec else "—"))
             self._events_table.setItem(idx, 10, QTableWidgetItem(f"{ev.time_saved_sec:.0f}" if ev.time_saved_sec else "—"))
+
+    def _open_crash_logs_folder(self) -> None:
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        from app.core.crash_reporter import get_crashes_dir
+
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(get_crashes_dir().resolve())))
 
     def _export_csv(self) -> None:
         path_str, _ = QFileDialog.getSaveFileName(

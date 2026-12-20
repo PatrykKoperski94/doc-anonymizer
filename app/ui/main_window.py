@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -51,6 +52,7 @@ from app.core.analytics_store import (
     estimate_manual_seconds,
     hash_doc_id,
 )
+from app.core.crash_reporter import log_handled_exception, record_breadcrumb
 from app.core.exporter_bundle import export_session_to_zip
 from app.core.i18n import tr
 from app.core.logo_matcher import file_to_logo_template, pil_image_to_logo_template
@@ -167,6 +169,23 @@ def _format_elapsed(seconds: float) -> str:
     if hrs > 0:
         return f"{hrs}:{mins:02d}:{rem:02d}"
     return f"{mins:02d}:{rem:02d}"
+
+
+def _elide_filename(name: str, max_chars: int = 38) -> str:
+    """Shorten very long filenames in the middle while preserving extension so UI never stretches."""
+    if len(name) <= max_chars:
+        return name
+    keep_head = max(10, int(max_chars * 0.58))
+    keep_tail = max(8, max_chars - keep_head - 1)
+    return f"{name[:keep_head]}…{name[-keep_tail:]}"
+
+
+def _set_elided_label_text(label: QLabel, full_text: str) -> None:
+    """Set label text elided cleanly to its available width without ever expanding the parent window."""
+    label.setToolTip(full_text)
+    avail = max(120, label.width() - 6)
+    fm = QFontMetrics(label.font())
+    label.setText(fm.elidedText(full_text, Qt.TextElideMode.ElideMiddle, avail))
 
 
 @dataclass
@@ -350,13 +369,18 @@ class SessionScanWorker(QThread):
             for idx in work_indices:
                 if self._cancelled:
                     break
-                _process_one(idx)
+                try:
+                    _process_one(idx)
+                except Exception as exc:
+                    log_handled_exception("SessionScanWorker", exc)
         else:
             with ThreadPoolExecutor(max_workers=file_workers) as pool:
                 futures = [pool.submit(_process_one, idx) for idx in work_indices]
                 for fut in as_completed(futures):
-                    # Surface any unexpected exception cleanly without crashing silently
-                    fut.result()
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        log_handled_exception("SessionScanWorker.future", exc)
 
         self.scan_finished.emit(self.session_id, self._open_review_after, self._cancelled)
 
@@ -562,8 +586,11 @@ class MainWindow(QMainWindow):
 
         self._lbl_bg_status = QLabel("")
         self._lbl_bg_status.setStyleSheet("color: #e2e8f0; font-size: 12px; font-weight: 600;")
+        self._lbl_bg_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._lbl_bg_status.setMinimumWidth(0)
 
         self._bg_progress = QProgressBar()
+        self._bg_progress.setObjectName("compactProgress")
         self._bg_progress.setRange(0, 1000)
         self._bg_progress.setValue(0)
         self._bg_progress.setTextVisible(False)
@@ -587,16 +614,18 @@ class MainWindow(QMainWindow):
         self._btn_bg_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_bg_cancel.clicked.connect(self._cancel_scan)
 
-        qb_lay.addWidget(self._lbl_bg_spinner)
-        qb_lay.addWidget(self._lbl_bg_status, 1)
-        qb_lay.addWidget(self._bg_progress)
-        qb_lay.addWidget(self._lbl_bg_elapsed)
-        qb_lay.addWidget(self._btn_bg_queue)
-        qb_lay.addWidget(self._btn_bg_jump)
-        qb_lay.addWidget(self._btn_bg_cancel)
+        vcenter = Qt.AlignmentFlag.AlignVCenter
+        qb_lay.addWidget(self._lbl_bg_spinner, 0, vcenter)
+        qb_lay.addWidget(self._lbl_bg_status, 1, vcenter)
+        qb_lay.addWidget(self._bg_progress, 0, vcenter)
+        qb_lay.addWidget(self._lbl_bg_elapsed, 0, vcenter)
+        qb_lay.addWidget(self._btn_bg_queue, 0, vcenter)
+        qb_lay.addWidget(self._btn_bg_jump, 0, vcenter)
+        qb_lay.addWidget(self._btn_bg_cancel, 0, vcenter)
         outer.addWidget(self._queue_banner)
 
         self.setCentralWidget(central)
+        self.statusBar().setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.statusBar().showMessage(tr("Ready"))
 
     def _rebuild_ui_for_language(self) -> None:
@@ -687,18 +716,34 @@ class MainWindow(QMainWindow):
         self._table.customContextMenuRequested.connect(self._on_files_table_context_menu)
         lay.addWidget(self._table, 1)
 
-        # Minimal, uncluttered Bottom Action Bar
+        # Minimal, uncluttered Bottom Action Bar (elided status + centered progress never stretches window!)
         bot = QHBoxLayout()
         bot.setSpacing(10)
 
+        self._inline_scan_box = QWidget()
+        self._inline_scan_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._inline_scan_box.setMinimumWidth(0)
+        scan_box_lay = QHBoxLayout(self._inline_scan_box)
+        scan_box_lay.setContentsMargins(0, 0, 0, 0)
+        scan_box_lay.setSpacing(10)
+
         self._lbl_scan_status = QLabel("")
         self._lbl_scan_status.setStyleSheet("color: #93c5fd; font-size: 12px; font-weight: 600;")
+        self._lbl_scan_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._lbl_scan_status.setMinimumWidth(0)
         self._lbl_scan_status.setVisible(False)
 
         self._progress = QProgressBar()
+        self._progress.setObjectName("compactProgress")
         self._progress.setRange(0, 1000)
         self._progress.setValue(0)
+        self._progress.setTextVisible(False)
+        self._progress.setFixedWidth(170)
+        self._progress.setFixedHeight(10)
         self._progress.setVisible(False)
+
+        scan_box_lay.addWidget(self._lbl_scan_status, 1, Qt.AlignmentFlag.AlignVCenter)
+        scan_box_lay.addWidget(self._progress, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._btn_cancel = QPushButton(tr("Cancel"))
         self._btn_cancel.setVisible(False)
@@ -712,12 +757,10 @@ class MainWindow(QMainWindow):
         self._btn_export_zip.setObjectName("successBtn")
         self._btn_export_zip.clicked.connect(self._export_session_zip)
 
-        bot.addWidget(self._lbl_scan_status)
-        bot.addWidget(self._progress, 1)
-        bot.addStretch(1)
-        bot.addWidget(self._btn_cancel)
-        bot.addWidget(self._btn_scan_review)
-        bot.addWidget(self._btn_export_zip)
+        bot.addWidget(self._inline_scan_box, 1, Qt.AlignmentFlag.AlignVCenter)
+        bot.addWidget(self._btn_cancel, 0, Qt.AlignmentFlag.AlignVCenter)
+        bot.addWidget(self._btn_scan_review, 0, Qt.AlignmentFlag.AlignVCenter)
+        bot.addWidget(self._btn_export_zip, 0, Qt.AlignmentFlag.AlignVCenter)
         lay.addLayout(bot)
         return tab
 
@@ -1691,6 +1734,15 @@ class MainWindow(QMainWindow):
             tr("Scanning \"{name}\"  •  {detail}", name=job.session_name, detail=self._scan_live_detail)
         )
         self._worker.start()
+        record_breadcrumb(
+            "scan_started",
+            files=work_count,
+            reanalyze=job.reanalyze_cached_only,
+            retry=bool(job.retry_rows),
+            workers=effective_policy.processing_workers,
+            gpu=effective_policy.use_gpu_acceleration,
+            dpi=effective_policy.ocr_dpi,
+        )
 
     def _start_next_queued_job(self) -> None:
         while self._scan_queue:
@@ -1760,17 +1812,18 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _friendly_banner_stage(stage: str, cur: int, tot: int, fname: str) -> str:
+        short_name = _elide_filename(fname, max_chars=38)
         if stage == "loading_models":
             return tr("Loading offline AI && OCR models...")
         if stage == "ocr":
-            return f"{fname} — " + tr("OCR page {cur}/{tot}...", cur=cur, tot=tot)
+            return f"{short_name} — " + tr("OCR page {cur}/{tot}...", cur=cur, tot=tot)
         if stage == "extract":
-            return f"{fname} — " + tr("Reading page {cur}/{tot}...", cur=cur, tot=tot)
+            return f"{short_name} — " + tr("Reading page {cur}/{tot}...", cur=cur, tot=tot)
         if stage == "detect":
-            return f"{fname} — " + tr("Detecting info {cur}/{tot}...", cur=cur, tot=tot)
+            return f"{short_name} — " + tr("Detecting info {cur}/{tot}...", cur=cur, tot=tot)
         if stage == "logos":
-            return f"{fname} — " + tr("Matching logos {cur}/{tot}...", cur=cur, tot=tot)
-        return fname
+            return f"{short_name} — " + tr("Matching logos {cur}/{tot}...", cur=cur, tot=tot)
+        return short_name
 
     def _on_file_started(self, session_id: str, row: int) -> None:
         if self._running_job is None or self._running_job.session_id != session_id:
@@ -1977,9 +2030,12 @@ class MainWindow(QMainWindow):
         # 1. Persistent bottom banner (always visible regardless of which session/view user is on)
         self._queue_banner.setVisible(True)
         self._lbl_bg_spinner.setText(spinner)
-        self._lbl_bg_status.setText(
-            tr("Scanning \"{name}\"  •  {detail}", name=self._running_job.session_name, detail=detail)
+        bg_full = tr(
+            "Scanning \"{name}\"  •  {detail}",
+            name=_elide_filename(self._running_job.session_name, max_chars=30),
+            detail=detail,
         )
+        _set_elided_label_text(self._lbl_bg_status, bg_full)
         if self._scan_warming_up:
             self._bg_progress.setRange(0, 0)
             self._lbl_bg_elapsed.setText(elapsed)
@@ -1998,7 +2054,7 @@ class MainWindow(QMainWindow):
         self._btn_bg_jump.setVisible(not viewing_running)
         if viewing_running:
             self._lbl_scan_status.setVisible(True)
-            self._lbl_scan_status.setText(f"{spinner}  {detail}  ({elapsed})")
+            _set_elided_label_text(self._lbl_scan_status, f"{spinner}  {detail}  ({elapsed})")
             self._progress.setVisible(True)
             if self._scan_warming_up:
                 self._progress.setRange(0, 0)

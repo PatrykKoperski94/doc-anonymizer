@@ -951,6 +951,10 @@ PL_TRANSLATIONS: dict[str, str] = {
     "↻ Retry Selected ({n}) (Safe CPU Mode)": "↻ Ponów zaznaczone ({n}) (bezpieczny tryb CPU)",
     "↻ Retry Failed Pages / Document (Safe CPU Mode)": "↻ Ponów błędne strony / dokument (bezpieczny tryb CPU)",
     "View Error Details...": "Pokaż szczegóły błędu...",
+    "Crash Logs": "Logi awarii",
+    "Open the hidden local folder containing diagnostic crash reports": (
+        "Otwórz ukryty lokalny folder z raportami diagnostycznymi awarii"
+    ),
     (
         "<b>How to review a document:</b><br>"
         "• <b>Click</b> any highlight to select it and show its corner resize handles.<br>"

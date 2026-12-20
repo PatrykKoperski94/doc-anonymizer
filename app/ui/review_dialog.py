@@ -13,6 +13,7 @@ from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QThread, QTimer, QU
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
+    QFontMetrics,
     QIcon,
     QImage,
     QKeyEvent,
@@ -43,6 +44,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -1345,9 +1347,10 @@ class ReviewStudioDialog(QDialog):
 
         self._lbl_file = QLabel("")
         self._lbl_file.setStyleSheet("font-weight: 700; font-size: 14px;")
+        self._lbl_file.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._lbl_file.setMinimumWidth(0)
 
-        doc_hdr.addWidget(self._lbl_file)
-        doc_hdr.addStretch(1)
+        doc_hdr.addWidget(self._lbl_file, 1)
 
         self._btn_undo = QPushButton("↶")
         self._btn_undo.setObjectName("iconBtn")
@@ -1792,7 +1795,9 @@ class ReviewStudioDialog(QDialog):
         self._current_page = 0
         self._selected_match_id = None
         fname = analysis.input_path.name
-        self._lbl_file.setText(fname)
+        fm = QFontMetrics(self._lbl_file.font())
+        avail_w = max(220, self._lbl_file.width() - 8)
+        self._lbl_file.setText(fm.elidedText(fname, Qt.TextElideMode.ElideMiddle, avail_w))
         self._lbl_file.setToolTip(fname)
         self._title_bar.set_center_title(tr("Document Review  •  {fname}", fname=fname))
 

@@ -578,6 +578,19 @@ def build_stylesheet(_theme: str = "dark") -> str:
         background-color: {c['primary']};
         border-radius: 6px;
     }}
+    QProgressBar#compactProgress {{
+        background-color: {c['surface_alt']};
+        border: 1px solid {c['border']};
+        border-radius: 5px;
+        min-height: 10px;
+        max-height: 10px;
+        padding: 0px;
+        margin: 0px;
+    }}
+    QProgressBar#compactProgress::chunk {{
+        background-color: {c['primary']};
+        border-radius: 4px;
+    }}
     QStatusBar {{
         background-color: {c['surface']};
         color: {c['text_muted']};
