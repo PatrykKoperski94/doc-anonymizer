@@ -75,6 +75,7 @@ _PII_SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
             ("PL_PESEL", "Numer PESEL"),
             ("PL_NIP", "Numer NIP"),
             ("PL_REGON", "Numer REGON"),
+            ("PL_KRS", "Numer KRS"),
             ("PL_ID_CARD", "Dowód osobisty"),
             ("PL_POSTAL_CODE", "Kody pocztowe (XX-XXX)"),
         ],

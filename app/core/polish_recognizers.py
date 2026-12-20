@@ -279,10 +279,10 @@ class PolishPhoneRecognizer(PatternRecognizer):
 
     def __init__(self, supported_language: str = "pl") -> None:
         patterns = [
-            # International format: +44 20 7946 0958, +1-212-555-0199, (+48) 600-111-222, 0048 500 123 456, +48601234567
+            # International format: +44 20 7946 0958, +33 1 42 68 53 00, +1-212-555-0199, (+48) 600-111-222, +48601234567
             Pattern(
                 name="intl_phone_full",
-                regex=r"(?<![\dA-Za-z])(?:\(?(?:\+|00)\d{1,3}\)?[\s\-\.]?)(?:\(\d{1,4}\)[\s\-\.]?)?(?:\d{2,4}[\s\-\.]?){2,4}\d{2,4}(?!\d)",
+                regex=r"(?<![\dA-Za-z])(?:\(?(?:\+|00)\d{1,3}\)?[\s\-\.]?)(?:\(\d{1,4}\)[\s\-\.]?)?(?:\d{1,4}[\s\-\.]?){2,5}\d{2,4}(?!\d)",
                 score=0.92,
             ),
             # Parenthesized area code: (212) 555-0147, (415) 890-3344, (022) 654-32-10
@@ -291,16 +291,16 @@ class PolishPhoneRecognizer(PatternRecognizer):
                 regex=r"(?<!\d)\(\d{2,4}\)[\s\-\.]?\d{3,4}[\s\-\.]?\d{2,4}(?:[\s\-\.]?\d{2})?(?!\d)",
                 score=0.90,
             ),
-            # Polish landline: 22 654 32 10 or 22-654-32-10
+            # Polish landline: 22 654 32 10, 22-654-32-10, 22/654-32-10
             Pattern(
                 name="pl_landline",
-                regex=r"(?<!\d)\d{2}[\s\-]\d{3}[\s\-]\d{2}[\s\-]\d{2}(?!\d)",
+                regex=r"(?<!\d)\d{2}[\s\-/]\d{3}[\s\-]\d{2}[\s\-]\d{2}(?!\d)",
                 score=0.82,
             ),
-            # Polish 9-digit mobile grouped: 501 234 567 or 602-777-888
+            # Polish 9-digit mobile grouped: 501 234 567, 602-777-888, 601.234.567
             Pattern(
                 name="pl_phone_local_grouped",
-                regex=r"(?<!\d)\d{3}[\s\-]\d{3}[\s\-]\d{3}(?!\d)",
+                regex=r"(?<!\d)\d{3}[\s\-\.]\d{3}[\s\-\.]\d{3}(?!\d)",
                 score=0.78,
             ),
             # US / North American 10-digit local phone: 212-555-0194 or 415.555.0163
@@ -470,6 +470,197 @@ class UkPostcodeRecognizer(PatternRecognizer):
         )
 
 
+class LabeledPhoneRecognizer(EntityRecognizer):
+    """Catches phone numbers right after explicit labels (even unspaced 9-digit mobile or country-code without '+')."""
+
+    _RE = re.compile(
+        r"(?i)\b(?:tel\.?|telefon|kom\.?|komórkowy|phone|mobile|mob\.?|fax|direct|call)\s*"
+        r"(?:nr\.?|no\.?)?\s*[:\-]?\s*"
+        r"((?:\+?\d{1,3}[\s\-\./]?)?(?:\(\d{2,4}\)[\s\-\./]?)?\d[\d\s\-\./]{7,16}\d)(?!\d)"
+    )
+
+    def __init__(self, supported_language: str = "pl") -> None:
+        super().__init__(
+            supported_entities=["PHONE_NUMBER"],
+            supported_language=supported_language,
+            name=f"LabeledPhoneRecognizer_{supported_language}",
+        )
+
+    def load(self) -> None:
+        return None
+
+    def analyze(self, text: str, entities: list[str], nlp_artifacts=None) -> list[RecognizerResult]:
+        if "PHONE_NUMBER" not in entities:
+            return []
+        hits: list[RecognizerResult] = []
+        for m in self._RE.finditer(text):
+            raw = m.group(1).strip()
+            digits = re.sub(r"\D", "", raw)
+            if not (9 <= len(digits) <= 15):
+                continue
+            if re.fullmatch(r"\d{4}[\-\./]\d{2}[\-\./]\d{2}", raw) or re.fullmatch(r"\d{2}[\-\./]\d{2}[\-\./]\d{4}", raw):
+                continue
+            hits.append(
+                RecognizerResult(
+                    entity_type="PHONE_NUMBER",
+                    start=m.start(1),
+                    end=m.end(1),
+                    score=0.92,
+                )
+            )
+        return hits
+
+
+class PolishKrsRecognizer(EntityRecognizer):
+    """Detects explicitly labeled Polish KRS company registration numbers (e.g. KRS: 0000123456)."""
+
+    _RE = re.compile(r"(?i)\b(?:nr\.?\s*)?KRS\s*[:\-]?\s*(\d{10})(?!\d)")
+
+    def __init__(self, supported_language: str = "pl") -> None:
+        super().__init__(
+            supported_entities=["PL_KRS"],
+            supported_language=supported_language,
+            name=f"PolishKrsRecognizer_{supported_language}",
+        )
+
+    def load(self) -> None:
+        return None
+
+    def analyze(self, text: str, entities: list[str], nlp_artifacts=None) -> list[RecognizerResult]:
+        if "PL_KRS" not in entities:
+            return []
+        return [
+            RecognizerResult(
+                entity_type="PL_KRS",
+                start=m.start(1),
+                end=m.end(1),
+                score=0.92,
+            )
+            for m in self._RE.finditer(text)
+        ]
+
+
+class CompanyNameRecognizer(EntityRecognizer):
+    """High-precision recognizer for Polish, English, and European company names with legal suffixes/prefixes."""
+
+    _NAME_WORD = r"[A-ZĄĆĘŁŃÓŚŹŻ0-9][A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż0-9&'\.\-]{0,30}"
+    _CONN_WORD = r"(?:&|of|the|w|z|na|dla|von|der|und|de|du|des)"
+    _HWS = r"[ \t]+"
+    _SUFFIX_RE = re.compile(
+        rf"(?<![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż0-9])"
+        rf"(?P<company>"
+        rf"(?:(?:P\.?P\.?H\.?U\.?|F\.?H\.?U\.?|P\.?H\.?U\.?|Grupa|Kancelaria|Biuro|Zakład|Firma){_HWS})?"
+        rf"{_NAME_WORD}(?:{_HWS}(?:{_NAME_WORD}|{_CONN_WORD})){{0,5}}"
+        rf"(?:,?{_HWS})"
+        rf"(?:"
+        rf"Sp\.?[ \t]*z[ \t]*o\.?[ \t]*o\.?(?:[ \t]*Sp\.?[ \t]*k\.?)?|"
+        rf"Spółka[ \t]+z[ \t]+ograniczoną[ \t]+odpowiedzialnością|"
+        rf"Spółka[ \t]+Akcyjna|"
+        rf"Sp\.?[ \t]*[jkpc]\.|"
+        rf"S\.?[ \t]*K\.?[ \t]*A\.?|"
+        rf"P\.?[ \t]*S\.?[ \t]*A\.?|"
+        rf"S\.A\.|"
+        rf"Ltd\.?|Limited|LLC|L\.L\.C\.|Inc\.?|Corp\.?|Corporation|PLC|LLP|GmbH|A\.?G\.?|"
+        rf"B\.V\.|N\.V\.|S\.à[ \t]*r\.l\.|S\.A\.R\.L\.|S\.r\.l\."
+        rf")"
+        rf")(?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż0-9])"
+    )
+    _PREFIX_RE = re.compile(
+        rf"(?<![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż0-9])"
+        rf"(?P<company>(?:P\.P\.H\.U\.|F\.H\.U\.|P\.H\.U\.){_HWS}{_NAME_WORD}(?:{_HWS}{_NAME_WORD}){{0,4}})"
+        rf"(?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż0-9])"
+    )
+    # Trim leading sentence glue words if regex started on e.g. "Between Northbridge Logistics Ltd."
+    _LEADING_GLUE = re.compile(
+        r"^(?:Between|From|To|For|By|With|At|In|On|The|This|That|Our|Your|Client|Vendor|Supplier|Contractor|"
+        r"Pomiędzy|Między|Przez|Dla|Od|Do|W|Z|Na|Firma|Spółka|Sprzedawca|Nabywca|Zleceniodawca|Zleceniobiorca|"
+        r"Zamawiający|Wykonawca|Wynajmujący|Najemca|Klient|Strona)\s+",
+        re.IGNORECASE,
+    )
+
+    def __init__(self, supported_language: str = "pl") -> None:
+        super().__init__(
+            supported_entities=["ORGANIZATION"],
+            supported_language=supported_language,
+            name=f"CompanyNameRecognizer_{supported_language}",
+        )
+
+    def load(self) -> None:
+        return None
+
+    def analyze(self, text: str, entities: list[str], nlp_artifacts=None) -> list[RecognizerResult]:
+        if "ORGANIZATION" not in entities:
+            return []
+        hits: list[RecognizerResult] = []
+        seen: set[tuple[int, int]] = set()
+        for rx in (self._SUFFIX_RE, self._PREFIX_RE):
+            for m in rx.finditer(text):
+                start, end = m.start("company"), m.end("company")
+                span = text[start:end]
+                # Iteratively trim leading sentence glue words (e.g. "Between Acme Corp.")
+                while True:
+                    gm = self._LEADING_GLUE.match(span)
+                    if not gm:
+                        break
+                    start += gm.end()
+                    span = text[start:end]
+                if len(span.strip()) < 4 or " " not in span.strip():
+                    continue
+                if (start, end) not in seen:
+                    seen.add((start, end))
+                    hits.append(
+                        RecognizerResult(
+                            entity_type="ORGANIZATION",
+                            start=start,
+                            end=end,
+                            score=0.90,
+                        )
+                    )
+        return hits
+
+
+class LabeledPersonNameRecognizer(EntityRecognizer):
+    """Catches Title-Case and ALL-CAPS person names right after explicit EN/PL form/signature labels."""
+
+    _RE = re.compile(
+        r"(?i)\b(?:imię\s+i\s+nazwisko|wnioskodawca|pacjent|pracownik|pełnomocnik|"
+        r"reprezentowan[yae]\s+przez|osoba\s+kontaktowa|podpis|sporządził[a]?|"
+        r"full\s+name|patient\s+name|employee\s+name|candidate\s+name|contact\s+person|"
+        r"signed\s+by|prepared\s+by|attention|attn\.?)\s*[:\-]\s*"
+        r"(?:(?:dr|prof\.|mgr|inż\.|hab\.|mr\.?|mrs\.?|ms\.?|pan|pani)\s+){0,2}"
+        r"([A-ZĄĆĘŁŃÓŚŹŻ][A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż'\-]+(?:\s+[A-ZĄĆĘŁŃÓŚŹŻ][A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż'\-]+){1,2})"
+    )
+
+    def __init__(self, supported_language: str = "pl") -> None:
+        super().__init__(
+            supported_entities=["PERSON"],
+            supported_language=supported_language,
+            name=f"LabeledPersonNameRecognizer_{supported_language}",
+        )
+
+    def load(self) -> None:
+        return None
+
+    def analyze(self, text: str, entities: list[str], nlp_artifacts=None) -> list[RecognizerResult]:
+        if "PERSON" not in entities:
+            return []
+        hits: list[RecognizerResult] = []
+        for m in self._RE.finditer(text):
+            name_txt = m.group(1).strip()
+            # Guard against matching company suffix as a person name
+            if re.search(r"(?i)\b(?:sp\.|ltd|llc|inc|corp|gmbh|s\.a\.)\b", name_txt):
+                continue
+            hits.append(
+                RecognizerResult(
+                    entity_type="PERSON",
+                    start=m.start(1),
+                    end=m.end(1),
+                    score=0.88,
+                )
+            )
+        return hits
+
+
 def build_custom_recognizers(languages: list[str]) -> list[EntityRecognizer]:
     """Instantiate custom EN/PL recognizers registered for every active language."""
     recognizers: list[EntityRecognizer] = []
@@ -481,10 +672,14 @@ def build_custom_recognizers(languages: list[str]) -> list[EntityRecognizer]:
             LabeledPolishPeselRecognizer(supported_language=lang),
             PolishNipRecognizer(supported_language=lang),
             PolishRegonRecognizer(supported_language=lang),
+            PolishKrsRecognizer(supported_language=lang),
             PolishIdCardRecognizer(supported_language=lang),
             PolishNrbIbanRecognizer(supported_language=lang),
             PolishPostalCodeRecognizer(supported_language=lang),
             PolishPhoneRecognizer(supported_language=lang),
+            LabeledPhoneRecognizer(supported_language=lang),
+            CompanyNameRecognizer(supported_language=lang),
+            LabeledPersonNameRecognizer(supported_language=lang),
             StreetAddressRecognizer(supported_language=lang),
             UkPostcodeRecognizer(supported_language=lang),
         ])

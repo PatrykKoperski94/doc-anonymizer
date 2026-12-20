@@ -107,6 +107,44 @@ def detect_segment_language(
     return default_lang if default_lang in allowed else allowed[0]
 
 
+_ORG_NOISE_EXACT: set[str] = {
+    "vat", "iso", "iec", "gdpr", "rodo", "pdf", "png", "jpg", "jpeg", "tiff", "docx", "zip", "csv", "json",
+    "krs", "nip", "regon", "pesel", "iban", "nrb", "swift", "bic", "pln", "eur", "usd", "gbp", "chf",
+    "nda", "msa", "sla", "faq", "b2b", "b2c", "ceo", "cfo", "cto", "hr", "it", "ai", "llm", "ocr",
+    "url", "http", "https", "tls", "ssl", "tcp", "udp", "ip", "dns", "api", "html", "xml", "sql",
+    "pin", "cvv", "cvc", "iban", "sepa", "eu", "ue", "uk", "us", "usa", "un", "nato", "ac", "dc",
+    "hardware", "firmware", "software", "server", "database", "network", "system", "platform",
+    "module", "version", "panel", "warranty", "maintenance", "operations", "department",
+    "faktura", "faktura vat", "umowa", "umowa zlecenie", "umowa najmu", "załącznik", "strona",
+    "invoice", "agreement", "contract", "non-disclosure agreement", "appendix", "section", "article",
+    "clause", "table", "page", "total", "subtotal", "net", "gross", "netto", "brutto", "razem", "suma",
+    "pismo procesowe", "karta informacyjna", "kwestionariusz osobowy", "wire transfer confirmation",
+    "employment offer summary", "clinical follow-up summary", "residential tenancy schedule",
+    "benefits enrollment record", "kodeks pracy", "kodeksu pracy", "kodeks cywilny", "kodeksu cywilnego",
+    "sp. z o.o.", "s.a.", "sp. k.", "sp. j.", "ltd", "ltd.", "llc", "inc", "inc.", "gmbh",
+}
+
+_ORG_NOISE_PREFIX_RE = re.compile(
+    r"(?i)^(?:iso[\s/]|http\s+\d|tls\s+\d|art\.\s*\d|section\s+\d|clause\s+\d|"
+    r"order\s+#|model\s+[a-z0-9\-]+|firmware\s+|vat\s+\d|port\s+\d|fv/\d|umowa\s+)"
+)
+
+
+def _is_non_company_org_noise(snippet: str) -> bool:
+    """Filter generic technical/legal acronyms & document headers falsely tagged as ORGANIZATION by NER."""
+    low = re.sub(r"\s+", " ", snippet.strip().strip(".,;:()[]{}\"'")).lower()
+    if not low or len(low) <= 1:
+        return True
+    if low in _ORG_NOISE_EXACT:
+        return True
+    if _ORG_NOISE_PREFIX_RE.match(low):
+        return True
+    # Pure numbers/measurements (e.g. "230V AC", "1920x1080", "500 mg", "12 450,00 PLN")
+    if re.fullmatch(r"[\d\s,.\-/×xX]+(?:v|hz|ac|dc|mm|cm|m|mg|kg|gb|mb|kb|%|pln|eur|usd|gbp)?", low):
+        return True
+    return False
+
+
 _ANALYZER_CACHE: dict[Path, object] = {}
 _ANALYZER_LOCK = threading.Lock()
 _SPACY_EXCLUDE_PIPES = [
@@ -193,7 +231,7 @@ class PiiDetector:
 
             ner_cfg = NerModelConfiguration(
                 model_to_presidio_entity_mapping=_NER_ENTITY_MAPPING,
-                low_score_entity_names=["ORGANIZATION"],
+                low_score_entity_names=[],
                 labels_to_ignore=[
                     "O",
                     "CARDINAL",
@@ -316,6 +354,8 @@ class PiiDetector:
                     if len(snippet) <= 1:
                         continue
                     if str(res.entity_type) == "DATE_TIME" and _is_non_identifying_date_noise(snippet):
+                        continue
+                    if str(res.entity_type) == "ORGANIZATION" and _is_non_company_org_noise(snippet):
                         continue
                     raw_hits.append(
                         DetectionMatch(

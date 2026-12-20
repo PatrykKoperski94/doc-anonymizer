@@ -802,6 +802,7 @@ PL_TRANSLATIONS: dict[str, str] = {
     "US Passport Numbers": "Numery paszportu USA",
     "US Driver's License": "Prawo jazdy USA",
     "UK NHS Number": "Numer NHS (UK)",
+    "Numer KRS": "Numer KRS",
     "Reset to Defaults": "Przywróć domyślne",
     "Restore recommended categories (keeps dates visible by default)": (
         "Przywróć zalecane kategorie (daty pozostają domyślnie widoczne)"

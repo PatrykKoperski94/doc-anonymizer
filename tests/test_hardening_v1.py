@@ -198,3 +198,42 @@ def test_dates_excluded_by_default_and_toggleable_plus_v2_migration(tmp_path: Pa
     save_policy(migrated, legacy_path)
     reloaded = load_policy(legacy_path)
     assert "DATE_TIME" in reloaded.enabled_pii_entities
+
+
+def test_companies_people_phones_and_krs_high_recall_without_noise() -> None:
+    from app.core.policy_store import load_default_policy
+
+    det = PiiDetector()
+    pol = load_default_policy()
+    sample = (
+        "UMOWA ZLECENIE\n"
+        "Between Northbridge Logistics Ltd. and Kowalski Budownictwo Sp. z o.o. (KRS: 0000482910).\n"
+        "Supplier: P.P.H.U. Pol-Trans and Vanguard Holdings LLC.\n"
+        "Imię i nazwisko: JAN KOWALSKI, tel. 601234567, kom. 501.234.567, biuro: 22/654-32-10.\n"
+        "Signed by: Dr. Emily Carter, Phone: 48 609 112 233.\n"
+        "Compliance: GDPR, RODO, ISO 9001:2015, VAT 23%, 12 450,00 PLN."
+    )
+    matches = det.analyze_text(sample, pol)
+    spans = {sample[m.start_char:m.end_char] for m in matches}
+    joined = " || ".join(spans)
+
+    for must_catch in (
+        "Northbridge Logistics Ltd.",
+        "Kowalski Budownictwo Sp. z o.o.",
+        "0000482910",
+        "P.P.H.U. Pol-Trans",
+        "Vanguard Holdings LLC",
+        "JAN KOWALSKI",
+        "601234567",
+        "501.234.567",
+        "22/654-32-10",
+        "Emily Carter",
+        "48 609 112 233",
+    ):
+        assert must_catch in joined, f"Missed {must_catch!r} in {spans}"
+
+    for must_not_org in ("GDPR", "RODO", "ISO 9001:2015", "VAT 23%", "UMOWA ZLECENIE"):
+        assert not any(
+            m.entity_type == "ORGANIZATION" and must_not_org.lower() in sample[m.start_char:m.end_char].lower()
+            for m in matches
+        ), f"False ORG on {must_not_org!r}: {spans}"

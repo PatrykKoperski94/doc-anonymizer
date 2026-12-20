@@ -36,6 +36,8 @@ def load_policy(path: Optional[Path] = None) -> PolicyConfig:
                         ents.append("STREET_ADDRESS")
                     if "UK_POSTCODE" not in ents:
                         ents.append("UK_POSTCODE")
+                if "PL_NIP" in ents and "PL_KRS" not in ents:
+                    ents.append("PL_KRS")
                 policy.enabled_pii_entities = ents
                 policy.policy_version = 2
                 try:

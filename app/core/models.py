@@ -121,6 +121,7 @@ DEFAULT_PII_ENTITIES: list[str] = [
     "PL_PESEL",
     "PL_NIP",
     "PL_REGON",
+    "PL_KRS",
     "PL_ID_CARD",
     "PL_POSTAL_CODE",
     "US_SSN",

@@ -17,7 +17,7 @@ _NON_BREAKING_ABBREVS: set[str] = {
     "ul", "al", "os", "pl", "lok", "m", "św", "sw", "ur", "sygn", "rej",
     "nr", "art", "ust", "pkt", "lit", "par", "poz",
     "np", "tj", "tzw", "m.in", "w", "dn", "zam", "tel", "kom",
-    "sp", "k.c", "k.p", "k.p.c", "dz", "u", "mgr", "inż",
+    "sp", "k.c", "k.p", "k.p.c", "dz", "u", "mgr", "inż", "p.p.h.u", "f.h.u", "p.h.u",
     "hab", "lek", "mec", "adw", "r.pr", "zł", "tys", "mln", "mld", "godz",
 }
 

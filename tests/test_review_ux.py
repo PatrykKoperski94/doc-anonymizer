@@ -107,14 +107,14 @@ def test_review_studio_power_ux_all_features(tmp_path: Path) -> None:
     pdf1 = _make_multipage_pdf(
         tmp_path / "doc1.pdf",
         [
-            "Project Falcon agreement for John Smith.\nEmail: john.smith@example.org.\nSecret tag: Project Falcon.",
-            "Second page references Project Falcon again for billing.",
+            "codename-falcon-99 agreement for John Smith.\nEmail: john.smith@example.org.\nSecret tag: codename-falcon-99.",
+            "Second page references codename-falcon-99 again for billing.",
         ],
     )
     pdf2 = _make_multipage_pdf(
         tmp_path / "doc2.pdf",
         [
-            "Another contract mentioning Project Falcon and Anna Nowak.",
+            "Another contract mentioning codename-falcon-99 and Anna Nowak.",
         ],
     )
 
@@ -173,7 +173,7 @@ def test_review_studio_power_ux_all_features(tmp_path: Path) -> None:
         # 2. Quick Search (Ctrl+F) + Hide in Document + Hide in Session
         dlg._open_search_bar()
         assert dlg._search_bar.isVisible()
-        dlg._txt_search.setText("Project Falcon")
+        dlg._txt_search.setText("codename-falcon-99")
         assert len(dlg._search_hits) == 3  # 2 on page 1 + 1 on page 2
         dlg._search_next()
         dlg._search_next()
@@ -182,9 +182,9 @@ def test_review_studio_power_ux_all_features(tmp_path: Path) -> None:
         assert dlg._current_page == 0
 
         dlg._hide_search_in_session()
-        assert any("Project Falcon" in m.matched_text and m.approved for m in an1.matches)
-        assert any("Project Falcon" in m.matched_text and m.approved for m in an2.matches)
-        assert any("Project Falcon" in p for r in session.local_rules for p in r.patterns)
+        assert any("codename-falcon-99" in m.matched_text and m.approved for m in an1.matches)
+        assert any("codename-falcon-99" in m.matched_text and m.approved for m in an2.matches)
+        assert any("codename-falcon-99" in p for r in session.local_rules for p in r.patterns)
 
         # Esc closes search bar without rejecting dialog
         esc_ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
@@ -226,12 +226,12 @@ def test_review_studio_power_ux_all_features(tmp_path: Path) -> None:
         dlg._copy_current_page_text()
         clip_page = app.clipboard().text()
         assert "john.smith@example.org" not in clip_page
-        assert "Project Falcon" not in clip_page
+        assert "codename-falcon-99" not in clip_page
 
         dlg._copy_full_document_text()
         clip_doc = app.clipboard().text()
         assert "--- Page 2 ---" in clip_doc
-        assert "Project Falcon" not in clip_doc
+        assert "codename-falcon-99" not in clip_doc
 
         # 6. Rotate Single Page (+90 deg) via background worker with progress bar, then Rotate All Pages (+90 deg)
         orig_w = an1.pages[0].width
