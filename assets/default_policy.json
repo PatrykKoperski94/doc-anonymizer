@@ -1,0 +1,74 @@
+{
+  "languages": ["en", "pl"],
+  "default_pii_enabled": true,
+  "enabled_pii_entities": [
+    "PERSON",
+    "EMAIL_ADDRESS",
+    "PHONE_NUMBER",
+    "CREDIT_CARD",
+    "IBAN_CODE",
+    "PL_PESEL",
+    "PL_NIP",
+    "PL_REGON",
+    "PL_ID_CARD",
+    "PL_POSTAL_CODE",
+    "LOCATION",
+    "ORGANIZATION",
+    "DATE_TIME",
+    "IP_ADDRESS",
+    "US_SSN"
+  ],
+  "pii_confidence_threshold": 0.45,
+  "ocr_low_confidence_threshold": 0.60,
+  "ocr_dpi": 200,
+  "export_markdown": true,
+  "export_docx_images": true,
+  "semantic_enabled": true,
+  "allowlist": [],
+  "sentence_rules": [
+    {
+      "id": "rule-confidential-settlement",
+      "name": "Confidential settlement / ugoda",
+      "enabled": true,
+      "mode": "PHRASE",
+      "action": "DROP_SENTENCE",
+      "patterns": [
+        "strictly confidential",
+        "without prejudice",
+        "ściśle poufne",
+        "poufna ugoda",
+        "tajemnica przedsiębiorstwa"
+      ],
+      "threshold": 0.72,
+      "case_sensitive": false
+    },
+    {
+      "id": "rule-approval-wildcard",
+      "name": "Approval signature line",
+      "enabled": false,
+      "mode": "WILDCARD",
+      "action": "DROP_SENTENCE",
+      "patterns": [
+        "approved by * for *",
+        "zatwierdził * dnia *"
+      ],
+      "threshold": 0.72,
+      "case_sensitive": false
+    },
+    {
+      "id": "rule-semantic-dispute",
+      "name": "Legal dispute / regulatory complaint (Semantic EN/PL)",
+      "enabled": false,
+      "mode": "SEMANTIC",
+      "action": "DROP_SENTENCE",
+      "patterns": [
+        "The client threatened to file a formal complaint with the regulator.",
+        "A private out-of-court settlement was reached between both parties.",
+        "Klient zagroził złożeniem skargi do organu nadzorczego.",
+        "Strony zawarły poufną ugodę pozasądową."
+      ],
+      "threshold": 0.58,
+      "case_sensitive": false
+    }
+  ]
+}

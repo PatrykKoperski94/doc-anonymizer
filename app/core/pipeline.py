@@ -1,0 +1,552 @@
+"""End-to-end offline anonymization pipeline with Human-in-the-Loop review & local RL learning."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Optional
+
+from app.core.exporter_text import anonymize_text_with_tokens, export_anonymized_markdown
+from app.core.feedback_store import FeedbackLearner
+from app.core.ingestion import (
+    DocumentNeedsReviewError,
+    extract_pages,
+    extract_single_page,
+    is_supported_file,
+    open_as_pdf_document,
+)
+from app.core.models import (
+    ActionType,
+    BoundingBox,
+    DetectionMatch,
+    FileProcessResult,
+    PageContent,
+    PolicyConfig,
+    SentenceSpan,
+)
+from app.core.ocr_engine import OcrEngine
+from app.core.paths import enforce_offline_env, get_models_dir
+from app.core.pii_detector import PiiDetector
+from app.core.policy_engine import merge_matches
+from app.core.redactor_pdf import redact_document_to_pdf
+from app.core.semantic_matcher import SemanticMatcher
+from app.core.sentence_rules import SentenceRuleEngine
+
+
+@dataclass
+class DocumentAnalysis:
+    """In-memory analysis state used for Human-in-the-Loop review, RL updates, and final export."""
+
+    input_path: Path
+    pages: list[PageContent]
+    matches: list[DetectionMatch]
+
+
+def extract_text_under_box(
+    page: PageContent,
+    box: BoundingBox,
+) -> tuple[str, int, int, Optional[SentenceSpan]]:
+    """Find OCR/PDF words overlapping a user-drawn rectangle, plus its enclosing sentence."""
+    hit_words = []
+    for w in page.words:
+        wb = w.bbox
+        inter_x = max(0.0, min(wb.x1, box.x1) - max(wb.x0, box.x0))
+        inter_y = max(0.0, min(wb.y1, box.y1) - max(wb.y0, box.y0))
+        w_area = max(1.0, (wb.x1 - wb.x0) * (wb.y1 - wb.y0))
+        if (inter_x * inter_y) / w_area >= 0.25:
+            hit_words.append(w)
+
+    if not hit_words:
+        return "", 0, 0, None
+
+    start_char = min(w.start_char for w in hit_words)
+    end_char = max(w.end_char for w in hit_words)
+    extracted = page.text[start_char:end_char].strip()
+
+    enclosing: Optional[SentenceSpan] = None
+    for s in page.sentences:
+        if s.start_char <= start_char and end_char <= s.end_char:
+            enclosing = s
+            break
+        # Or highest overlap sentence
+        if min(s.end_char, end_char) > max(s.start_char, start_char):
+            enclosing = s
+
+    return extracted, start_char, end_char, enclosing
+
+
+def verify_models_manifest(models_dir: Optional[Path] = None) -> tuple[bool, list[str]]:
+    """Verify vendored offline model files against manifest.sha256.json."""
+    root = models_dir or get_models_dir()
+    manifest_path = root / "manifest.sha256.json"
+    if not manifest_path.exists():
+        return False, [f"Missing model manifest: {manifest_path}"]
+
+    try:
+        expected: dict[str, str] = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, [f"Corrupted model manifest: {exc}"]
+
+    errors: list[str] = []
+    for rel, expected_hash in expected.items():
+        fpath = root / rel
+        if not fpath.exists():
+            errors.append(f"Missing model file: {rel}")
+            continue
+        h = hashlib.sha256()
+        with fpath.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        if h.hexdigest() != expected_hash:
+            errors.append(f"Checksum mismatch: {rel}")
+
+    return len(errors) == 0, errors
+
+
+def collect_input_files(paths: list[Path], recursive: bool = True) -> list[Path]:
+    """Expand dropped files and directories into a deduplicated, sorted list of supported files."""
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for p in paths:
+        if p.is_file() and is_supported_file(p):
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                found.append(rp)
+        elif p.is_dir():
+            iterator = p.rglob("*") if recursive else p.glob("*")
+            for child in sorted(iterator):
+                if is_supported_file(child):
+                    rp = child.resolve()
+                    if rp not in seen:
+                        seen.add(rp)
+                        found.append(rp)
+    return found
+
+
+class AnonymizerPipeline:
+    """Main offline engine orchestrating OCR, EN/PL PII, sentence rules, RL learning, and exports."""
+
+    def __init__(
+        self,
+        models_dir: Optional[Path] = None,
+        feedback_store_path: Optional[Path] = None,
+    ) -> None:
+        enforce_offline_env()
+        self.models_dir = models_dir or get_models_dir()
+        self.ocr_engine = OcrEngine(models_dir=self.models_dir / "ocr")
+        self.pii_detector = PiiDetector(models_dir=self.models_dir)
+        self.semantic_matcher = SemanticMatcher(cache_dir=self.models_dir / "embeddings")
+        self.sentence_rules = SentenceRuleEngine(semantic_matcher=self.semantic_matcher)
+        self.feedback_learner = FeedbackLearner(
+            store_path=feedback_store_path,
+            semantic_matcher=self.semantic_matcher,
+        )
+
+    def _detect_page_matches(self, page: PageContent, policy: PolicyConfig) -> list[DetectionMatch]:
+        pii = self.pii_detector.analyze_page(page, policy=policy)
+        rules = self.sentence_rules.evaluate_page(page, policy=policy)
+        learned = self.feedback_learner.find_learned_matches_on_page(page)
+
+        # Apply negative RL suppressions to machine hits before merging.
+        pii_filtered = self.feedback_learner.filter_machine_matches(page.text, pii)
+        rules_filtered = self.feedback_learner.filter_machine_matches(page.text, rules)
+
+        return merge_matches(
+            page.text,
+            pii_filtered,
+            [*rules_filtered, *learned],
+            policy=policy,
+            page=page,
+        )
+
+    def analyze_sample_text(
+        self,
+        text: str,
+        policy: PolicyConfig,
+    ) -> tuple[str, list[DetectionMatch]]:
+        """Run default PII + user sentence rules + learned RL rules on pasted sample text."""
+        pii = self.pii_detector.analyze_text(text, policy=policy, page_index=0)
+        rules = self.sentence_rules.evaluate_text(text, policy=policy, page_index=0)
+        learned = self.feedback_learner.find_learned_matches_on_text(text, page_index=0)
+
+        pii_filtered = self.feedback_learner.filter_machine_matches(text, pii)
+        rules_filtered = self.feedback_learner.filter_machine_matches(text, rules)
+
+        merged = merge_matches(text, pii_filtered, [*rules_filtered, *learned], policy=policy, page=None)
+        anonymized = anonymize_text_with_tokens(text, merged)
+        return anonymized, merged
+
+    def analyze_document(
+        self,
+        input_path: Path,
+        policy: PolicyConfig,
+    ) -> DocumentAnalysis:
+        """Ingest, OCR (if scanned), and detect all PII + user rules + learned RL matches."""
+        doc = open_as_pdf_document(input_path)
+        try:
+            pages = extract_pages(
+                doc,
+                ocr_engine=self.ocr_engine,
+                ocr_dpi=policy.ocr_dpi,
+            )
+        finally:
+            doc.close()
+
+        all_matches: list[DetectionMatch] = []
+        for page in pages:
+            all_matches.extend(self._detect_page_matches(page, policy=policy))
+
+        return DocumentAnalysis(input_path=input_path, pages=pages, matches=all_matches)
+
+    def reanalyze_cached_analysis(
+        self,
+        analysis: DocumentAnalysis,
+        policy: PolicyConfig,
+    ) -> DocumentAnalysis:
+        """Re-run PII + global/session rules + RL on cached OCR pages WITHOUT re-running OCR!
+
+        Preserves all user-drawn manual boxes so editing rules inside a session is instant.
+        """
+        manual_boxes = [m for m in analysis.matches if m.manual]
+        fresh_matches: list[DetectionMatch] = []
+        for page in analysis.pages:
+            fresh_matches.extend(self._detect_page_matches(page, policy=policy))
+        fresh_matches.extend(manual_boxes)
+        fresh_matches.sort(key=lambda m: (m.page_index, m.start_char))
+        analysis.matches = fresh_matches
+        return analysis
+
+    def rotate_and_reanalyze_pages(
+        self,
+        analysis: DocumentAnalysis,
+        page_indices: list[int],
+        delta_deg: int,
+        policy: PolicyConfig,
+        on_progress: Optional[Callable[[int, int, int, str], None]] = None,
+    ) -> int:
+        """Rotate one or more pages clockwise, re-extract/re-OCR each, and re-detect PII.
+
+        Calls on_progress(completed_steps, total_steps, page_index, stage) where stage is
+        "ocr" | "detect" | "done". Returns total new matches detected on rotated pages.
+        """
+        valid_indices = sorted({i for i in page_indices if 0 <= i < len(analysis.pages)})
+        if not valid_indices:
+            return 0
+
+        total_steps = len(valid_indices) * 2
+        completed = 0
+        rotated_set = set(valid_indices)
+        updated_pages: dict[int, PageContent] = {}
+        fresh_matches: list[DetectionMatch] = []
+
+        doc = open_as_pdf_document(analysis.input_path)
+        try:
+            for p_idx in valid_indices:
+                old_page = analysis.pages[p_idx]
+                new_rot = (int(getattr(old_page, "rotation", 0)) + int(delta_deg)) % 360
+                if on_progress is not None:
+                    on_progress(completed, total_steps, p_idx, "ocr")
+                updated_page = extract_single_page(
+                    doc,
+                    page_idx=p_idx,
+                    ocr_engine=self.ocr_engine,
+                    ocr_dpi=policy.ocr_dpi,
+                    force_ocr=old_page.is_scanned,
+                    extra_rotation=new_rot,
+                )
+                updated_pages[p_idx] = updated_page
+                completed += 1
+
+                if on_progress is not None:
+                    on_progress(completed, total_steps, p_idx, "detect")
+                fresh_matches.extend(self._detect_page_matches(updated_page, policy=policy))
+                completed += 1
+                if on_progress is not None:
+                    on_progress(completed, total_steps, p_idx, "done")
+        finally:
+            doc.close()
+
+        for p_idx, upage in updated_pages.items():
+            analysis.pages[p_idx] = upage
+
+        kept_other_pages = [m for m in analysis.matches if m.page_index not in rotated_set]
+        kept_other_pages.extend(fresh_matches)
+        kept_other_pages.sort(key=lambda m: (m.page_index, m.start_char))
+        analysis.matches = kept_other_pages
+        return len(fresh_matches)
+
+    def rotate_and_reanalyze_page(
+        self,
+        analysis: DocumentAnalysis,
+        page_index: int,
+        delta_deg: int,
+        policy: PolicyConfig,
+    ) -> tuple[PageContent, int]:
+        """Rotate a single page by delta_deg clockwise, re-extract/re-OCR it, and re-detect PII."""
+        if page_index < 0 or page_index >= len(analysis.pages):
+            raise IndexError(f"Page index out of range: {page_index}")
+        cnt = self.rotate_and_reanalyze_pages(
+            analysis=analysis,
+            page_indices=[page_index],
+            delta_deg=delta_deg,
+            policy=policy,
+        )
+        return analysis.pages[page_index], cnt
+
+    def analyze_for_review(
+        self,
+        input_path: Path,
+        policy: PolicyConfig,
+    ) -> tuple[FileProcessResult, Optional[DocumentAnalysis]]:
+        """Run OCR + detection only and return a 'ready_for_review' result without writing output yet."""
+        result = FileProcessResult(input_path=str(input_path), status="processing")
+        try:
+            analysis = self.analyze_document(input_path, policy=policy)
+        except DocumentNeedsReviewError as exc:
+            result.status = "needs_review"
+            result.review_reasons.append(str(exc))
+            return result, None
+        except Exception as exc:
+            result.status = "error"
+            result.error_message = str(exc)
+            return result, None
+
+        self._populate_result_counts(result, analysis, policy)
+        result.status = "needs_review" if result.review_reasons else "ready_for_review"
+        return result, analysis
+
+    def apply_feedback_to_analysis(self, analysis: DocumentAnalysis) -> tuple[int, int]:
+        """Propagate latest local RL feedback across ALL pages of an already-analyzed document.
+
+        Returns (newly_suppressed_count, newly_added_count).
+        """
+        suppressed_count = 0
+        added_count = 0
+
+        # 1. Auto-disapprove any machine match that matches newly learned negative feedback.
+        for m in analysis.matches:
+            if m.manual:
+                continue
+            if m.approved and m.matched_text and self.feedback_learner.is_suppressed(m.matched_text):
+                m.approved = False
+                suppressed_count += 1
+
+        # 2. Discover new positively learned terms & semantic matches across every page.
+        for page in analysis.pages:
+            learned_hits = self.feedback_learner.find_learned_matches_on_page(page)
+            page_existing = [m for m in analysis.matches if m.page_index == page.page_index]
+
+            for cand in learned_hits:
+                already_covered = False
+                for ex in page_existing:
+                    if ex.end_char > ex.start_char and cand.end_char > cand.start_char:
+                        same_span = (
+                            abs(cand.start_char - ex.start_char) <= 2
+                            and abs(cand.end_char - ex.end_char) <= 2
+                        )
+                        if same_span:
+                            if not ex.approved and not self.feedback_learner.is_suppressed(cand.matched_text):
+                                ex.approved = True
+                                added_count += 1
+                            already_covered = True
+                            break
+                        # Only consider covered if an ALREADY-APPROVED match encloses this span.
+                        if ex.approved and ex.start_char <= cand.start_char and cand.end_char <= ex.end_char:
+                            already_covered = True
+                            break
+                if not already_covered:
+                    analysis.matches.append(cand)
+                    page_existing.append(cand)
+                    added_count += 1
+
+        analysis.matches.sort(key=lambda m: (m.page_index, m.start_char))
+        return suppressed_count, added_count
+
+    def export_reviewed_document(
+        self,
+        analysis: DocumentAnalysis,
+        output_dir: Path,
+        policy: PolicyConfig,
+        relative_subdir: Optional[Path] = None,
+    ) -> FileProcessResult:
+        """Burn the user's approved redactions into _redacted.pdf (+ optional _anonymized.md)."""
+        result = FileProcessResult(input_path=str(analysis.input_path), status="processing")
+        try:
+            doc = open_as_pdf_document(analysis.input_path)
+        except DocumentNeedsReviewError as exc:
+            result.status = "needs_review"
+            result.review_reasons.append(str(exc))
+            return result
+        except Exception as exc:
+            result.status = "error"
+            result.error_message = str(exc)
+            return result
+
+        try:
+            target_dir = output_dir / relative_subdir if relative_subdir else output_dir
+            target_dir.mkdir(parents=True, exist_ok=True)
+            stem = analysis.input_path.stem
+            out_pdf = target_dir / f"{stem}_redacted.pdf"
+            if out_pdf.resolve() == analysis.input_path.resolve():
+                out_pdf = target_dir / f"{stem}_redacted_copy.pdf"
+
+            redact_document_to_pdf(
+                src_doc=doc,
+                pages=analysis.pages,
+                matches=analysis.matches,
+                output_pdf_path=out_pdf,
+                ocr_dpi=policy.ocr_dpi,
+            )
+            result.output_pdf_path = str(out_pdf)
+
+            if policy.export_markdown:
+                out_md = target_dir / f"{stem}_anonymized.md"
+                export_anonymized_markdown(
+                    source_name=analysis.input_path.name,
+                    pages=analysis.pages,
+                    matches=analysis.matches,
+                    output_md_path=out_md,
+                )
+                result.output_md_path = str(out_md)
+
+            self._populate_result_counts(result, analysis, policy)
+            result.status = "needs_review" if result.review_reasons else "redacted"
+            return result
+        except Exception as exc:
+            result.status = "error"
+            result.error_message = str(exc)
+            return result
+        finally:
+            doc.close()
+
+    def process_file(
+        self,
+        input_path: Path,
+        output_dir: Path,
+        policy: PolicyConfig,
+        relative_subdir: Optional[Path] = None,
+    ) -> tuple[FileProcessResult, Optional[DocumentAnalysis]]:
+        """One-shot analyze + export (used by automated bulk mode and tests)."""
+        res, analysis = self.analyze_for_review(input_path, policy=policy)
+        if analysis is None:
+            return res, None
+        exported = self.export_reviewed_document(
+            analysis=analysis,
+            output_dir=output_dir,
+            policy=policy,
+            relative_subdir=relative_subdir,
+        )
+        return exported, analysis
+
+    def process_batch(
+        self,
+        input_files: list[Path],
+        output_dir: Path,
+        policy: PolicyConfig,
+        on_progress: Optional[Callable[[int, int, FileProcessResult], None]] = None,
+    ) -> list[FileProcessResult]:
+        """Process a batch of files sequentially (RAM-safe on regular laptops) and write audit reports."""
+        output_dir.mkdir(parents=True, exist_ok=True)
+        results: list[FileProcessResult] = []
+        total = len(input_files)
+
+        for idx, fpath in enumerate(input_files, start=1):
+            res, _ = self.process_file(fpath, output_dir=output_dir, policy=policy)
+            results.append(res)
+            if on_progress is not None:
+                on_progress(idx, total, res)
+
+        write_audit_reports(results, output_dir=output_dir)
+        return results
+
+    @staticmethod
+    def _populate_result_counts(
+        result: FileProcessResult,
+        analysis: DocumentAnalysis,
+        policy: PolicyConfig,
+    ) -> None:
+        pages = analysis.pages
+        result.page_count = len(pages)
+        result.scanned_pages = sum(1 for p in pages if p.is_scanned)
+        scanned_confs = [p.ocr_confidence for p in pages if p.is_scanned and p.words]
+        result.min_ocr_confidence = round(min(scanned_confs), 3) if scanned_confs else 1.0
+
+        counts: dict[str, int] = {}
+        result.redacted_spans_count = 0
+        result.dropped_sentences_count = 0
+        result.flagged_count = 0
+
+        for m in analysis.matches:
+            if not m.approved:
+                if m.action == ActionType.FLAG_ONLY:
+                    result.flagged_count += 1
+                continue
+            if m.action == ActionType.REDACT_SPAN:
+                result.redacted_spans_count += 1
+            elif m.action == ActionType.DROP_SENTENCE:
+                result.dropped_sentences_count += 1
+            counts[m.entity_type] = counts.get(m.entity_type, 0) + 1
+        result.counts_by_type = counts
+
+        result.review_reasons = []
+        if result.min_ocr_confidence < policy.ocr_low_confidence_threshold:
+            result.review_reasons.append(
+                f"Low OCR confidence ({result.min_ocr_confidence:.0%} < {policy.ocr_low_confidence_threshold:.0%})"
+            )
+        if result.flagged_count > 0:
+            result.review_reasons.append(f"{result.flagged_count} flagged sentence(s) awaiting approval")
+        if all(not p.text.strip() for p in pages):
+            result.review_reasons.append("No text detected on any page (blank or unreadable scan)")
+
+
+def write_audit_reports(results: list[FileProcessResult], output_dir: Path) -> tuple[Path, Path]:
+    """Write zero-PII audit summaries in both JSON and CSV formats."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    json_path = output_dir / "redaction_report.json"
+    json_payload = [r.model_dump() for r in results]
+    json_path.write_text(json.dumps(json_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    csv_path = output_dir / "redaction_report.csv"
+    fieldnames = [
+        "input_path",
+        "output_pdf_path",
+        "output_md_path",
+        "status",
+        "page_count",
+        "scanned_pages",
+        "min_ocr_confidence",
+        "redacted_spans_count",
+        "dropped_sentences_count",
+        "flagged_count",
+        "counts_by_type",
+        "review_reasons",
+        "error_message",
+    ]
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in results:
+            writer.writerow(
+                {
+                    "input_path": r.input_path,
+                    "output_pdf_path": r.output_pdf_path or "",
+                    "output_md_path": r.output_md_path or "",
+                    "status": r.status,
+                    "page_count": r.page_count,
+                    "scanned_pages": r.scanned_pages,
+                    "min_ocr_confidence": r.min_ocr_confidence,
+                    "redacted_spans_count": r.redacted_spans_count,
+                    "dropped_sentences_count": r.dropped_sentences_count,
+                    "flagged_count": r.flagged_count,
+                    "counts_by_type": json.dumps(r.counts_by_type, ensure_ascii=False),
+                    "review_reasons": "; ".join(r.review_reasons),
+                    "error_message": r.error_message or "",
+                }
+            )
+
+    return json_path, csv_path

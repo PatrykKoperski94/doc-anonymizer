@@ -1,0 +1,1402 @@
+"""Clean, non-technical MainWindow with Welcome Page, Session Browser, Sidebar Search, and ZIP Export."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+from PySide6.QtCore import QPoint, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QFontMetrics, QIcon, QMouseEvent, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app import __version__
+from app.core.analytics_store import (
+    AnalyticsEvent,
+    AnalyticsStore,
+    estimate_manual_seconds,
+    hash_doc_id,
+)
+from app.core.exporter_bundle import export_session_to_zip
+from app.core.i18n import tr
+from app.core.models import FileProcessResult, PolicyConfig, SentenceRule
+from app.core.paths import get_assets_dir
+from app.core.pipeline import (
+    AnonymizerPipeline,
+    DocumentAnalysis,
+    collect_input_files,
+)
+from app.core.policy_store import load_policy, save_policy
+from app.core.session_store import (
+    SessionData,
+    SessionDocument,
+    SessionStore,
+    build_effective_policy,
+    promote_rule_to_global,
+)
+from app.ui.global_settings_dialog import GlobalSettingsDialog
+from app.ui.pages_settings import _FRIENDLY_ACTION_LABELS, _FRIENDLY_MODE_LABELS
+from app.ui.review_dialog import ReviewStudioDialog
+from app.ui.rules_tab import RuleEditorDialog
+from app.ui.session_browser import SessionBrowserPage, WelcomePage
+from app.ui.theme import enable_dialog_maximize, style_clean_table
+from app.ui.titlebar import CustomTitleBar, apply_win11_frameless_polish, make_frameless_window
+
+
+class DropZoneFrame(QFrame):
+    """Interactive drag-and-drop area accepting PDFs/images — click or double-click to choose files or a folder."""
+
+    files_dropped = Signal(list)
+    browse_files_requested = Signal()
+    browse_folder_requested = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("dropZone")
+        self.setProperty("dragActive", False)
+        self.setAcceptDrops(True)
+        self.setMinimumHeight(88)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        layout = QVBoxLayout(self)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.setSpacing(4)
+        title = QLabel(tr("Drop documents or folders here"))
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setStyleSheet("font-size: 15px; font-weight: 600;")
+        sub = QLabel(tr("Click or double-click to select files or folders  •  PDF, PNG, JPG, TIFF"))
+        sub.setObjectName("mutedLabel")
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(title)
+        layout.addWidget(sub)
+
+    def _refresh_style(self, active: bool) -> None:
+        self.setProperty("dragActive", active)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def _show_browse_menu(self, global_pos: QPoint) -> None:
+        menu = QMenu(self)
+        act_files = menu.addAction(tr("Select Files..."))
+        act_folder = menu.addAction(tr("Select Folder..."))
+        chosen = menu.exec(global_pos)
+        if chosen == act_files:
+            self.browse_files_requested.emit()
+        elif chosen == act_folder:
+            self.browse_folder_requested.emit()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._show_browse_menu(event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._show_browse_menu(event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            self._refresh_style(True)
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # type: ignore[override]
+        self._refresh_style(False)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self._refresh_style(False)
+        paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
+        if paths:
+            self.files_dropped.emit(paths)
+
+
+class SessionScanWorker(QThread):
+    """Background worker that scans unscanned files or re-evaluates cached documents."""
+
+    file_started = Signal(int)
+    file_finished = Signal(int, object, object, float)
+    scan_finished = Signal(bool)
+
+    def __init__(
+        self,
+        pipeline: AnonymizerPipeline,
+        docs: list[SessionDocument],
+        effective_policy: PolicyConfig,
+        reanalyze_cached_only: bool = False,
+        open_review_after: bool = True,
+    ) -> None:
+        super().__init__()
+        self._pipeline = pipeline
+        self._docs = docs
+        self._policy = effective_policy
+        self._reanalyze_cached_only = reanalyze_cached_only
+        self._open_review_after = open_review_after
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        for idx, sdoc in enumerate(self._docs):
+            if self._cancelled:
+                break
+            fpath = Path(sdoc.input_path)
+
+            if sdoc.pages:
+                if self._reanalyze_cached_only:
+                    self.file_started.emit(idx)
+                    t0 = time.perf_counter()
+                    analysis = DocumentAnalysis(
+                        input_path=fpath,
+                        pages=sdoc.pages,
+                        matches=list(sdoc.matches),
+                    )
+                    self._pipeline.reanalyze_cached_analysis(analysis, self._policy)
+                    res = sdoc.result.model_copy(deep=True)
+                    self._pipeline._populate_result_counts(res, analysis, self._policy)
+                    res.status = "needs_review" if res.review_reasons else "ready_for_review"
+                    self.file_finished.emit(idx, res, analysis, round(time.perf_counter() - t0, 3))
+                continue
+
+            if self._reanalyze_cached_only:
+                continue
+
+            self.file_started.emit(idx)
+            t0 = time.perf_counter()
+            res, analysis = self._pipeline.analyze_for_review(fpath, policy=self._policy)
+            self.file_finished.emit(idx, res, analysis, round(time.perf_counter() - t0, 3))
+
+        self.scan_finished.emit(self._open_review_after)
+
+
+class MainWindow(QMainWindow):
+    """Non-technical, session-oriented desktop window."""
+
+    def __init__(
+        self,
+        session_store: Optional[SessionStore] = None,
+        pipeline: Optional[AnonymizerPipeline] = None,
+        analytics_store: Optional[AnalyticsStore] = None,
+    ) -> None:
+        super().__init__()
+        self.setWindowTitle(f"Doc Anonymizer v{__version__}")
+        self.resize(1240, 780)
+        self._edge_resizer = make_frameless_window(self)
+
+        self._pipeline = pipeline or AnonymizerPipeline()
+        self._global_policy = load_policy()
+        self._session_store = session_store or SessionStore()
+        self._analytics = analytics_store or AnalyticsStore()
+        self._sessions: list[SessionData] = []
+        self._filtered_sessions: list[SessionData] = []
+        self._active_session: Optional[SessionData] = None
+        self._worker: Optional[SessionScanWorker] = None
+
+        assets = get_assets_dir()
+        self._ico_review = QIcon(str(assets / "action_review.png"))
+        self._ico_trash = QIcon(str(assets / "action_trash.png"))
+
+        self._build_ui()
+        self._reload_sessions_index()
+        self._show_welcome_page()
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        apply_win11_frameless_polish(self)
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.cancel()
+            self._worker.wait(3000)
+        super().closeEvent(event)
+
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # Integrated Discord-style custom titlebar (single app icon — no OS bar duplication!)
+        self._title_bar = CustomTitleBar(
+            self,
+            brand_text="Doc Anonymizer",
+            center_title=tr("Home"),
+        )
+        outer.addWidget(self._title_bar)
+
+        body = QWidget()
+        root = QHBoxLayout(body)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # --- Left Sidebar ---
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebarFrame")
+        sidebar.setFixedWidth(250)
+        side_lay = QVBoxLayout(sidebar)
+        side_lay.setContentsMargins(12, 14, 12, 14)
+        side_lay.setSpacing(8)
+
+        btn_new_sess = QPushButton(tr("+ New Session"))
+        btn_new_sess.setObjectName("primaryBtn")
+        btn_new_sess.clicked.connect(self._create_new_session_prompt)
+        side_lay.addWidget(btn_new_sess)
+
+        self._btn_nav_home = QPushButton(tr("Home"))
+        self._btn_nav_home.setObjectName("sidebarNavBtn")
+        self._btn_nav_home.clicked.connect(self._show_welcome_page)
+        side_lay.addWidget(self._btn_nav_home)
+
+        self._btn_nav_browser = QPushButton(tr("All Sessions"))
+        self._btn_nav_browser.setObjectName("sidebarNavBtn")
+        self._btn_nav_browser.clicked.connect(self._show_session_browser)
+        side_lay.addWidget(self._btn_nav_browser)
+
+        # Compact search bar for quick session lookup
+        lbl_sess = QLabel(tr("SESSIONS"))
+        lbl_sess.setStyleSheet("color: #64748b; font-size: 10px; font-weight: 700; padding: 8px 4px 2px 4px;")
+        side_lay.addWidget(lbl_sess)
+
+        self._txt_side_search = QLineEdit()
+        self._txt_side_search.setObjectName("sidebarSearch")
+        self._txt_side_search.setPlaceholderText(tr("Search sessions..."))
+        self._txt_side_search.textChanged.connect(self._populate_sidebar_sessions)
+        side_lay.addWidget(self._txt_side_search)
+
+        self._sess_list = QListWidget()
+        self._sess_list.setObjectName("sidebarList")
+        self._sess_list.itemClicked.connect(self._on_sidebar_session_clicked)
+        side_lay.addWidget(self._sess_list, 1)
+
+        # Single Global Settings button (ONLY in left tray!)
+        self._btn_gear = QPushButton(tr("⚙  Settings"))
+        self._btn_gear.setObjectName("gearBtn")
+        self._btn_gear.setToolTip(tr("Open Global Settings & Rules"))
+        self._btn_gear.clicked.connect(self._open_global_settings)
+        side_lay.addWidget(self._btn_gear)
+
+        root.addWidget(sidebar)
+
+        # --- Right Stacked Views: 0=Welcome, 1=Session Browser, 2=Active Session ---
+        self._main_stack = QStackedWidget()
+
+        self._welcome_page = WelcomePage()
+        self._welcome_page.new_session_requested.connect(self._create_new_session_prompt)
+        self._welcome_page.browse_sessions_requested.connect(self._show_session_browser)
+        self._welcome_page.open_session_requested.connect(self._open_session_by_id)
+        self._main_stack.addWidget(self._welcome_page)
+
+        self._browser_page = SessionBrowserPage()
+        self._browser_page.new_session_requested.connect(self._create_new_session_prompt)
+        self._browser_page.open_session_requested.connect(self._open_session_by_id)
+        self._browser_page.rename_session_requested.connect(self._rename_session_by_id)
+        self._browser_page.duplicate_session_requested.connect(self._duplicate_session_by_id)
+        self._browser_page.delete_session_requested.connect(self._delete_session_by_id)
+        self._main_stack.addWidget(self._browser_page)
+
+        self._session_workspace = self._build_session_workspace()
+        self._main_stack.addWidget(self._session_workspace)
+
+        root.addWidget(self._main_stack, 1)
+        outer.addWidget(body, 1)
+        self.setCentralWidget(central)
+        self.statusBar().showMessage(tr("Ready"))
+
+    def _rebuild_ui_for_language(self) -> None:
+        """Rebuild the MainWindow UI in-place when the user switches EN <-> PL in Global Settings."""
+        prev_idx = self._main_stack.currentIndex()
+        active_sid = self._active_session.id if self._active_session else None
+        active_tab = self._session_tabs.currentIndex() if hasattr(self, "_session_tabs") else 0
+
+        self._build_ui()
+        self._reload_sessions_index()
+        if prev_idx == 2 and active_sid:
+            self._open_session_by_id(active_sid)
+            self._session_tabs.setCurrentIndex(active_tab)
+        elif prev_idx == 1:
+            self._show_session_browser()
+        else:
+            self._show_welcome_page()
+
+    def _build_session_workspace(self) -> QWidget:
+        workspace = QWidget()
+        ws_lay = QVBoxLayout(workspace)
+        ws_lay.setContentsMargins(20, 16, 20, 14)
+        ws_lay.setSpacing(12)
+
+        # Clean Session Header with adaptive auto-sizing session name field
+        hdr_row = QHBoxLayout()
+        lbl_s = QLabel(tr("Session:"))
+        lbl_s.setObjectName("mutedLabel")
+        self._txt_sess_name = QLineEdit()
+        self._txt_sess_name.setMinimumWidth(220)
+        self._txt_sess_name.setMaximumWidth(580)
+        self._txt_sess_name.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self._txt_sess_name.setStyleSheet("font-size: 14px; font-weight: 600;")
+        self._txt_sess_name.textChanged.connect(self._adjust_session_name_width)
+        self._txt_sess_name.editingFinished.connect(self._on_session_name_edited)
+
+        hdr_row.addWidget(lbl_s)
+        hdr_row.addWidget(self._txt_sess_name)
+        hdr_row.addStretch(1)
+        ws_lay.addLayout(hdr_row)
+
+        # Tabs: Documents | Session Rules (This Session Only)
+        self._session_tabs = QTabWidget()
+        self._session_tabs.addTab(self._build_files_tab(), tr("Documents"))
+        self._session_tabs.addTab(self._build_session_rules_tab(), tr("Rules for This Session"))
+        ws_lay.addWidget(self._session_tabs, 1)
+        return workspace
+
+    def _build_files_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(12)
+
+        # Interactive Drop Zone (drop OR click/double-click to pick files or folders)
+        self._drop_zone = DropZoneFrame()
+        self._drop_zone.files_dropped.connect(self._add_paths)
+        self._drop_zone.browse_files_requested.connect(self._browse_files)
+        self._drop_zone.browse_folder_requested.connect(self._browse_folder)
+        lay.addWidget(self._drop_zone)
+
+        # Spacious Documents Table with inline Review & Remove actions directly on each row
+        self._table = QTableWidget(0, 7)
+        style_clean_table(self._table)
+        self._table.verticalHeader().setDefaultSectionSize(44)
+        self._table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self._table.setHorizontalHeaderLabels(
+            [
+                tr("Document"),
+                tr("Status"),
+                tr("Pages"),
+                tr("Hidden Details"),
+                tr("Hidden Sentences"),
+                tr("Notes"),
+                tr("Actions"),
+            ]
+        )
+        self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col in (1, 2, 3, 4):
+            self._table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        self._table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self._table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        self._table.setColumnWidth(6, 92)
+        self._table.doubleClicked.connect(self._open_review_selected)
+        self._table.selectionModel().selectionChanged.connect(self._update_action_buttons)
+        self._table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._table.customContextMenuRequested.connect(self._on_files_table_context_menu)
+        lay.addWidget(self._table, 1)
+
+        # Minimal, uncluttered Bottom Action Bar
+        bot = QHBoxLayout()
+        bot.setSpacing(10)
+
+        self._progress = QProgressBar()
+        self._progress.setValue(0)
+        self._progress.setVisible(False)
+
+        self._btn_cancel = QPushButton(tr("Cancel"))
+        self._btn_cancel.setVisible(False)
+        self._btn_cancel.clicked.connect(self._cancel_scan)
+
+        self._btn_scan_review = QPushButton(tr("Analyze Documents"))
+        self._btn_scan_review.setObjectName("primaryBtn")
+        self._btn_scan_review.clicked.connect(self._start_scan_and_review)
+
+        self._btn_export_zip = QPushButton(tr("Export Approved (.zip)..."))
+        self._btn_export_zip.setObjectName("successBtn")
+        self._btn_export_zip.clicked.connect(self._export_session_zip)
+
+        bot.addWidget(self._progress, 1)
+        bot.addStretch(1)
+        bot.addWidget(self._btn_cancel)
+        bot.addWidget(self._btn_scan_review)
+        bot.addWidget(self._btn_export_zip)
+        lay.addLayout(bot)
+        return tab
+
+    def _build_session_rules_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(12)
+
+        hdr = QHBoxLayout()
+        title = QLabel(tr("Rules for This Session"))
+        title.setObjectName("pageTitle")
+        badge = QLabel(tr("Applies Only to This Session"))
+        badge.setObjectName("scopeBadgeLocal")
+        hdr.addWidget(title)
+        hdr.addWidget(badge)
+        hdr.addStretch(1)
+        lay.addLayout(hdr)
+
+        sub = QLabel(
+            tr(
+                "Add phrases or topics to hide only inside this session. "
+                "Click 'Promote to Global' on any rule if you want it to apply to all future sessions."
+            )
+        )
+        sub.setObjectName("mutedLabel")
+        sub.setWordWrap(True)
+        lay.addWidget(sub)
+
+        bar = QHBoxLayout()
+        btn_add = QPushButton(tr("+ Add Session Rule"))
+        btn_add.setObjectName("primaryBtn")
+        btn_add.clicked.connect(self._add_local_rule)
+        btn_apply = QPushButton(tr("Apply Rules to Documents"))
+        btn_apply.clicked.connect(self._reapply_rules_fast)
+        bar.addWidget(btn_add)
+        bar.addStretch(1)
+        bar.addWidget(btn_apply)
+        lay.addLayout(bar)
+
+        # Card-based Session Rules list (zero cramped spreadsheet!)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self._local_cards_host = QWidget()
+        self._local_cards_lay = QVBoxLayout(self._local_cards_host)
+        self._local_cards_lay.setContentsMargins(0, 0, 6, 0)
+        self._local_cards_lay.setSpacing(10)
+        scroll.setWidget(self._local_cards_host)
+        lay.addWidget(scroll, 2)
+
+        allow_box = QGroupBox(tr("Always Keep Visible in This Session (one per line)"))
+        al = QVBoxLayout(allow_box)
+        self._txt_local_allow = QPlainTextEdit()
+        self._txt_local_allow.setMaximumHeight(90)
+        self._txt_local_allow.setPlaceholderText(tr("Words or phrases to keep visible in this session"))
+        self._txt_local_allow.textChanged.connect(self._on_local_allow_changed)
+        al.addWidget(self._txt_local_allow)
+        lay.addWidget(allow_box, 0)
+        return tab
+
+    # ------------------------------------------------------------------
+    # Navigation: Home (Welcome) / All Sessions Browser / Active Session
+    # ------------------------------------------------------------------
+
+    def _set_nav_active(self, which: str) -> None:
+        self._btn_nav_home.setProperty("active", which == "home")
+        self._btn_nav_browser.setProperty("active", which == "browser")
+        for b in (self._btn_nav_home, self._btn_nav_browser):
+            b.style().unpolish(b)
+            b.style().polish(b)
+        if which != "session":
+            self._sess_list.clearSelection()
+
+    def _show_welcome_page(self) -> None:
+        self._active_session = None
+        self._welcome_page.refresh_recent(self._sessions)
+        self._main_stack.setCurrentIndex(0)
+        self._title_bar.set_center_title(tr("Home"))
+        self._set_nav_active("home")
+
+    def _show_session_browser(self) -> None:
+        self._active_session = None
+        self._browser_page.set_sessions(self._sessions)
+        self._main_stack.setCurrentIndex(1)
+        self._title_bar.set_center_title(tr("All Sessions"))
+        self._set_nav_active("browser")
+
+    def _open_session_by_id(self, session_id: str) -> None:
+        loaded = self._session_store.load_session(session_id)
+        if loaded is None:
+            return
+        self._active_session = loaded
+        self._sync_workspace_from_session(loaded)
+        self._main_stack.setCurrentIndex(2)
+        self._txt_sess_name.clearFocus()
+        self._title_bar.set_center_title(loaded.name)
+        self._set_nav_active("session")
+        self._highlight_sidebar_session(session_id)
+
+    # ------------------------------------------------------------------
+    # Sessions Index, Search, Naming, Rename, Duplicate, Delete
+    # ------------------------------------------------------------------
+
+    def _reload_sessions_index(self) -> None:
+        self._sessions = self._session_store.list_sessions()
+        self._populate_sidebar_sessions()
+        self._welcome_page.refresh_recent(self._sessions)
+        self._browser_page.set_sessions(self._sessions)
+
+    def _populate_sidebar_sessions(self) -> None:
+        query = self._txt_side_search.text().strip().casefold()
+        self._filtered_sessions = []
+        for s in self._sessions:
+            if query:
+                file_names = " ".join(Path(d.input_path).name for d in s.documents).casefold()
+                if query not in s.name.casefold() and query not in file_names:
+                    continue
+            self._filtered_sessions.append(s)
+
+        self._sess_list.blockSignals(True)
+        self._sess_list.clear()
+        active_id = self._active_session.id if self._active_session else None
+        for idx, s in enumerate(self._filtered_sessions):
+            tag = tr("{n} file(s)", n=len(s.documents))
+            item = QListWidgetItem(f"{s.name}\n  {tag}")
+            item.setData(Qt.ItemDataRole.UserRole, s.id)
+            self._sess_list.addItem(item)
+            if active_id and s.id == active_id:
+                self._sess_list.setCurrentRow(idx)
+        self._sess_list.blockSignals(False)
+
+    def _highlight_sidebar_session(self, session_id: str) -> None:
+        self._sess_list.blockSignals(True)
+        for i in range(self._sess_list.count()):
+            item = self._sess_list.item(i)
+            if item and item.data(Qt.ItemDataRole.UserRole) == session_id:
+                self._sess_list.setCurrentRow(i)
+                break
+        self._sess_list.blockSignals(False)
+
+    def _on_sidebar_session_clicked(self, item: QListWidgetItem) -> None:
+        sid = item.data(Qt.ItemDataRole.UserRole)
+        if sid:
+            self._open_session_by_id(sid)
+
+    def _create_new_session_prompt(self) -> None:
+        if self._worker and self._worker.isRunning():
+            QMessageBox.information(self, tr("Scan in Progress"), tr("Please wait for the current scan to finish."))
+            return
+        default_name = tr("Session {dt}", dt=datetime.now().strftime("%Y-%m-%d %H:%M"))
+        name, ok = QInputDialog.getText(
+            self,
+            tr("New Session"),
+            tr("Give this session a name (or press Enter to keep the default):"),
+            text=default_name,
+        )
+        if not ok:
+            return
+        chosen = name.strip() or default_name
+        new_sess = self._session_store.create_session(name=chosen)
+        self._reload_sessions_index()
+        self._open_session_by_id(new_sess.id)
+
+    def _rename_session_by_id(self, session_id: str) -> None:
+        sess = self._session_store.load_session(session_id)
+        if sess is None:
+            return
+        new_name, ok = QInputDialog.getText(self, tr("Rename Session"), tr("Session name:"), text=sess.name)
+        if ok and new_name.strip():
+            sess.name = new_name.strip()
+            self._session_store.save_session(sess)
+            self._reload_sessions_index()
+
+    def _duplicate_session_by_id(self, session_id: str) -> None:
+        sess = self._session_store.load_session(session_id)
+        if sess is None:
+            return
+        copy = sess.model_copy(deep=True)
+        copy.id = f"sess-{uuid.uuid4().hex[:10]}"
+        copy.name = tr("{name} (Copy)", name=sess.name)
+        copy.last_export_zip_path = None
+        copy.created_at = datetime.now().isoformat(timespec="seconds")
+        self._session_store.save_session(copy)
+        self._reload_sessions_index()
+
+    def _delete_session_by_id(self, session_id: str) -> None:
+        sess = self._session_store.load_session(session_id)
+        if sess is None:
+            return
+        ans = QMessageBox.question(
+            self,
+            tr("Delete Session"),
+            tr(
+                "Delete session \"{name}\"?\n(Your original files and any exported ZIPs on disk stay untouched.)",
+                name=sess.name,
+            ),
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self._session_store.delete_session(session_id)
+            if self._active_session and self._active_session.id == session_id:
+                self._active_session = None
+            self._reload_sessions_index()
+            if self._main_stack.currentIndex() == 2 and self._active_session is None:
+                self._show_welcome_page()
+
+    # ------------------------------------------------------------------
+    # Active Session Sync & Helpers
+    # ------------------------------------------------------------------
+
+    def _adjust_session_name_width(self) -> None:
+        fm = QFontMetrics(self._txt_sess_name.font())
+        text_w = fm.horizontalAdvance(self._txt_sess_name.text() or "Session") + 42
+        self._txt_sess_name.setFixedWidth(max(220, min(580, text_w)))
+
+    def _sync_workspace_from_session(self, session: SessionData) -> None:
+        self._txt_sess_name.blockSignals(True)
+        self._txt_sess_name.setText(session.name)
+        self._txt_sess_name.setCursorPosition(0)
+        self._txt_sess_name.blockSignals(False)
+        self._adjust_session_name_width()
+        if self._main_stack.currentIndex() == 2:
+            self._title_bar.set_center_title(session.name)
+
+        self._txt_local_allow.blockSignals(True)
+        self._txt_local_allow.setPlainText("\n".join(session.local_allowlist))
+        self._txt_local_allow.blockSignals(False)
+
+        self._refresh_files_table()
+        self._rebuild_local_rule_cards()
+        self._update_action_buttons()
+
+    def _save_active_session(self) -> None:
+        if self._active_session is None:
+            return
+        self._session_store.save_session(self._active_session)
+        self._reload_sessions_index()
+        self._sync_workspace_from_session(self._active_session)
+
+    def _get_effective_policy(self) -> PolicyConfig:
+        if self._active_session is None:
+            return self._global_policy.model_copy(deep=True)
+        return build_effective_policy(self._global_policy, self._active_session)
+
+    # Accessor used by tests & Playground
+    def _get_current_policy(self) -> PolicyConfig:
+        return self._get_effective_policy()
+
+    def _on_session_name_edited(self) -> None:
+        if self._active_session is None:
+            return
+        self._txt_sess_name.clearFocus()
+        self._txt_sess_name.setCursorPosition(0)
+        name = self._txt_sess_name.text().strip()
+        if name and name != self._active_session.name:
+            self._active_session.name = name
+            self._save_active_session()
+
+    # ------------------------------------------------------------------
+    # Session-Scoped Rule Cards + Promote to Global
+    # ------------------------------------------------------------------
+
+    def _rebuild_local_rule_cards(self) -> None:
+        while self._local_cards_lay.count():
+            item = self._local_cards_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        if self._active_session is None or not self._active_session.local_rules:
+            empty = QLabel(
+                tr(
+                    "No session-specific rules yet. Click '+ Add Session Rule' to add phrases or topics for this session only."
+                )
+            )
+            empty.setObjectName("mutedLabel")
+            empty.setWordWrap(True)
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setContentsMargins(16, 26, 16, 26)
+            self._local_cards_lay.addWidget(empty)
+            self._local_cards_lay.addStretch(1)
+            return
+
+        for idx, rule in enumerate(self._active_session.local_rules):
+            self._local_cards_lay.addWidget(self._build_local_rule_card(idx, rule))
+        self._local_cards_lay.addStretch(1)
+
+    def _build_local_rule_card(self, idx: int, rule: SentenceRule) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        row = QHBoxLayout(card)
+        row.setContentsMargins(14, 12, 14, 12)
+        row.setSpacing(12)
+
+        cb = QCheckBox("")
+        cb.setChecked(rule.enabled)
+        cb.toggled.connect(lambda checked, i=idx: self._toggle_local_rule(i, checked))
+        row.addWidget(cb, alignment=Qt.AlignmentFlag.AlignTop)
+
+        info = QVBoxLayout()
+        info.setSpacing(4)
+        top = QHBoxLayout()
+        lbl_name = QLabel(rule.name)
+        lbl_name.setObjectName("cardTitle")
+        p_mode = QLabel(tr(_FRIENDLY_MODE_LABELS.get(rule.mode, rule.mode.value)))
+        p_mode.setObjectName("scopeBadgeLocal")
+        p_act = QLabel(tr(_FRIENDLY_ACTION_LABELS.get(rule.action, rule.action.value)))
+        p_act.setObjectName("scopeBadgeGlobal")
+        top.addWidget(lbl_name)
+        top.addWidget(p_mode)
+        top.addWidget(p_act)
+        top.addStretch(1)
+        info.addLayout(top)
+
+        preview = "  •  ".join(rule.patterns[:4])
+        if len(rule.patterns) > 4:
+            preview += tr(" (+{n} more)", n=len(rule.patterns) - 4)
+        lbl_p = QLabel(preview)
+        lbl_p.setObjectName("mutedLabel")
+        lbl_p.setWordWrap(True)
+        info.addWidget(lbl_p)
+        row.addLayout(info, 1)
+
+        btn_promote = QPushButton(tr("↑ Make Global"))
+        btn_promote.setToolTip(tr("Copy this rule into Global Settings so it applies to all future sessions"))
+        btn_edit = QPushButton(tr("Edit"))
+        btn_del = QPushButton(tr("Delete"))
+        btn_promote.clicked.connect(lambda _=False, i=idx: self._promote_local_rule(i))
+        btn_edit.clicked.connect(lambda _=False, i=idx: self._edit_local_rule(i))
+        btn_del.clicked.connect(lambda _=False, i=idx: self._delete_local_rule(i))
+        row.addWidget(btn_promote)
+        row.addWidget(btn_edit)
+        row.addWidget(btn_del)
+        return card
+
+    def _toggle_local_rule(self, idx: int, enabled: bool) -> None:
+        if self._active_session and 0 <= idx < len(self._active_session.local_rules):
+            self._active_session.local_rules[idx].enabled = enabled
+            self._session_store.save_session(self._active_session)
+
+    def _on_local_allow_changed(self) -> None:
+        if self._active_session is None:
+            return
+        self._active_session.local_allowlist = [
+            line.strip() for line in self._txt_local_allow.toPlainText().splitlines() if line.strip()
+        ]
+        self._session_store.save_session(self._active_session)
+
+    def _add_local_rule(self) -> None:
+        if self._active_session is None:
+            return
+        dlg = RuleEditorDialog(parent=self)
+        enable_dialog_maximize(dlg)
+        dlg.setWindowTitle(tr("Add Rule for This Session"))
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._active_session.local_rules.append(dlg.build_rule(enabled=True))
+            self._save_active_session()
+
+    def _edit_local_rule(self, idx: int) -> None:
+        if self._active_session is None or not (0 <= idx < len(self._active_session.local_rules)):
+            return
+        existing = self._active_session.local_rules[idx]
+        dlg = RuleEditorDialog(rule=existing, parent=self)
+        enable_dialog_maximize(dlg)
+        dlg.setWindowTitle(tr("Edit Session Rule"))
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._active_session.local_rules[idx] = dlg.build_rule(enabled=existing.enabled)
+            self._save_active_session()
+
+    def _delete_local_rule(self, idx: int) -> None:
+        if self._active_session is None or not (0 <= idx < len(self._active_session.local_rules)):
+            return
+        self._active_session.local_rules.pop(idx)
+        self._save_active_session()
+
+    def _promote_local_rule(self, idx: int) -> None:
+        if self._active_session is None or not (0 <= idx < len(self._active_session.local_rules)):
+            return
+        rule = self._active_session.local_rules[idx]
+        promoted = promote_rule_to_global(
+            session=self._active_session,
+            rule_id=rule.id,
+            global_policy=self._global_policy,
+            remove_from_session=False,
+        )
+        if promoted is not None:
+            save_policy(self._global_policy)
+            self.statusBar().showMessage(tr("Added \"{name}\" to Global Settings.", name=promoted.name))
+            QMessageBox.information(
+                self,
+                tr("Added to Global Settings"),
+                tr("\"{name}\" will now apply automatically to all future sessions.", name=promoted.name),
+            )
+
+    # ------------------------------------------------------------------
+    # Global Settings (Single Gear Button in Left Sidebar)
+    # ------------------------------------------------------------------
+
+    def _open_global_settings(self) -> None:
+        dlg = GlobalSettingsDialog(
+            policy=self._global_policy,
+            pipeline=self._pipeline,
+            get_policy_fn=self._get_effective_policy,
+            analytics_store=self._analytics,
+            get_sessions_fn=lambda: self._sessions,
+            parent=self,
+        )
+        dlg.policy_changed.connect(self._on_global_policy_changed)
+        dlg.language_changed.connect(lambda _lang: self._rebuild_ui_for_language())
+        dlg.exec()
+
+    def _on_global_policy_changed(self, policy: PolicyConfig) -> None:
+        self._global_policy = policy
+        save_policy(policy)
+
+    # ------------------------------------------------------------------
+    # Documents Table, Scanning, Review Studio & Clean ZIP Export
+    # ------------------------------------------------------------------
+
+    def _refresh_files_table(self) -> None:
+        self._table.setRowCount(0)
+        if self._active_session is None:
+            return
+        for row, sdoc in enumerate(self._active_session.documents):
+            self._table.insertRow(row)
+            self._table.setItem(row, 0, QTableWidgetItem(Path(sdoc.input_path).name))
+            self._update_row_display(row, sdoc.result)
+
+    def _update_row_display(self, row: int, res: FileProcessResult) -> None:
+        label_map = {
+            "queued": tr("Not Scanned"),
+            "ready_for_review": tr("Ready to Review"),
+            "approved": tr("Approved"),
+            "redacted": tr("Approved"),
+            "needs_review": tr("Needs Attention"),
+            "error": tr("Could Not Read"),
+        }
+        status_item = QTableWidgetItem(label_map.get(res.status, res.status.replace("_", " ").title()))
+        if res.status in ("approved", "redacted"):
+            status_item.setForeground(QColor("#34d399"))
+        elif res.status == "ready_for_review":
+            status_item.setForeground(QColor("#60a5fa"))
+        elif res.status == "needs_review":
+            status_item.setForeground(QColor("#f59e0b"))
+        elif res.status == "error":
+            status_item.setForeground(QColor("#f87171"))
+        self._table.setItem(row, 1, status_item)
+
+        self._table.setItem(row, 2, QTableWidgetItem(str(res.page_count) if res.page_count else "—"))
+        self._table.setItem(row, 3, QTableWidgetItem(str(res.redacted_spans_count) if res.page_count else "—"))
+        self._table.setItem(row, 4, QTableWidgetItem(str(res.dropped_sentences_count) if res.page_count else "—"))
+
+        notes = "; ".join(res.review_reasons) if res.review_reasons else (res.error_message or ("OK" if res.page_count else "—"))
+        self._table.setItem(row, 5, QTableWidgetItem(notes))
+
+        # Column 6: Clean uniform icon actions (Review eye icon + Remove trash icon)
+        has_pages = (
+            self._active_session is not None
+            and 0 <= row < len(self._active_session.documents)
+            and bool(self._active_session.documents[row].pages)
+        )
+        act_wrap = QWidget()
+        act_wrap.setStyleSheet("background: transparent;")
+        act_lay = QHBoxLayout(act_wrap)
+        act_lay.setContentsMargins(6, 2, 6, 2)
+        act_lay.setSpacing(6)
+        act_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        if has_pages:
+            btn_rev = QPushButton("")
+            btn_rev.setObjectName("iconBtn")
+            btn_rev.setIcon(self._ico_review)
+            btn_rev.setIconSize(QSize(16, 16))
+            btn_rev.setFixedSize(30, 30)
+            btn_rev.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_rev.setToolTip(tr("Review document"))
+            btn_rev.clicked.connect(lambda _=False, r=row: self._open_review_studio(start_row=r))
+            act_lay.addWidget(btn_rev)
+
+        btn_del = QPushButton("")
+        btn_del.setObjectName("iconBtn")
+        btn_del.setIcon(self._ico_trash)
+        btn_del.setIconSize(QSize(16, 16))
+        btn_del.setFixedSize(30, 30)
+        btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_del.setToolTip(tr("Remove document from session"))
+        btn_del.clicked.connect(
+            lambda _=False, r=row: QTimer.singleShot(0, lambda idx=r: self._remove_file_at(idx))
+        )
+        act_lay.addWidget(btn_del)
+        self._table.setCellWidget(row, 6, act_wrap)
+
+    def _browse_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            tr("Select Documents"),
+            "",
+            tr("Documents (*.pdf *.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp)"),
+        )
+        if files:
+            self._add_paths([Path(f) for f in files])
+
+    def _browse_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, tr("Select Folder"))
+        if folder:
+            self._add_paths([Path(folder)])
+
+    def _add_paths(self, paths: list[Path]) -> None:
+        if self._active_session is None:
+            return
+        new_files = collect_input_files(paths, recursive=True)
+        existing = {Path(d.input_path).resolve() for d in self._active_session.documents}
+        added = 0
+        for f in new_files:
+            if f.resolve() not in existing:
+                self._active_session.documents.append(
+                    SessionDocument(
+                        input_path=str(f),
+                        result=FileProcessResult(input_path=str(f), status="queued"),
+                    )
+                )
+                existing.add(f.resolve())
+                added += 1
+        if added:
+            self._save_active_session()
+
+    def _remove_file_at(self, row: int) -> None:
+        if self._active_session is None or (self._worker and self._worker.isRunning()):
+            return
+        if 0 <= row < len(self._active_session.documents):
+            self._active_session.documents.pop(row)
+            self._save_active_session()
+
+    def _start_scan_and_review(self) -> None:
+        if self._active_session is None or not self._active_session.documents:
+            QMessageBox.information(
+                self,
+                tr("No Documents"),
+                tr("Drop or click above to add at least one document first."),
+            )
+            return
+        unscanned = [d for d in self._active_session.documents if not d.pages]
+        if not unscanned:
+            self._open_review_studio(start_row=0)
+            return
+        self._run_worker(reanalyze_cached_only=False, open_review_after=True)
+
+    def _reapply_rules_fast(self) -> None:
+        if self._active_session is None or not any(d.pages for d in self._active_session.documents):
+            QMessageBox.information(
+                self,
+                tr("Analyze First"),
+                tr("Click 'Analyze Documents' once before re-scanning with rules."),
+            )
+            return
+        # Switch to Documents tab so the user immediately sees the progress bar and scanning status.
+        self._session_tabs.setCurrentIndex(0)
+        self._run_worker(reanalyze_cached_only=True, open_review_after=False)
+
+    def _run_worker(self, reanalyze_cached_only: bool, open_review_after: bool) -> None:
+        assert self._active_session is not None
+        effective_policy = self._get_effective_policy()
+        total = len(self._active_session.documents)
+        self._progress.setVisible(True)
+        self._progress.setMaximum(max(1, total))
+        self._progress.setValue(0)
+        self._btn_scan_review.setEnabled(False)
+        self._btn_export_zip.setEnabled(False)
+        self._btn_cancel.setVisible(True)
+        self._btn_cancel.setEnabled(True)
+        self.statusBar().showMessage(tr("Scanning documents..."))
+
+        self._worker = SessionScanWorker(
+            pipeline=self._pipeline,
+            docs=list(self._active_session.documents),
+            effective_policy=effective_policy,
+            reanalyze_cached_only=reanalyze_cached_only,
+            open_review_after=open_review_after,
+        )
+        self._worker.file_started.connect(self._on_file_started)
+        self._worker.file_finished.connect(self._on_file_finished)
+        self._worker.scan_finished.connect(self._on_scan_finished)
+        self._worker.start()
+
+    def _cancel_scan(self) -> None:
+        if self._worker and self._worker.isRunning():
+            self._worker.cancel()
+
+    def _on_file_started(self, row: int) -> None:
+        self._table.setItem(row, 1, QTableWidgetItem(tr("Scanning...")))
+
+    def _on_file_finished(
+        self,
+        row: int,
+        res: FileProcessResult,
+        analysis: Optional[DocumentAnalysis],
+        duration_sec: float = 0.0,
+    ) -> None:
+        if self._active_session and 0 <= row < len(self._active_session.documents):
+            sdoc = self._active_session.documents[row]
+            sdoc.result = res
+            if analysis is not None:
+                sdoc.pages = analysis.pages
+                sdoc.matches = analysis.matches
+                dig_pages = max(0, res.page_count - res.scanned_pages)
+                ext = Path(sdoc.input_path).suffix.lower()
+                est_manual = estimate_manual_seconds(
+                    digital_pages=dig_pages,
+                    scanned_pages=res.scanned_pages,
+                    redacted_spans=res.redacted_spans_count,
+                    dropped_sentences=res.dropped_sentences_count,
+                    transcribed_to_docx=ext in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"),
+                )
+                self._analytics.record_event(
+                    AnalyticsEvent(
+                        event_type="document_scanned",
+                        session_id=self._active_session.id,
+                        doc_hash=hash_doc_id(sdoc.input_path),
+                        file_ext=ext,
+                        page_count=res.page_count,
+                        digital_pages=dig_pages,
+                        scanned_pages=res.scanned_pages,
+                        min_ocr_confidence=res.min_ocr_confidence,
+                        auto_spans=res.redacted_spans_count,
+                        auto_sentences=res.dropped_sentences_count,
+                        entity_counts=dict(res.counts_by_type or {}),
+                        scan_duration_sec=duration_sec,
+                        estimated_manual_sec=est_manual,
+                        actual_total_sec=duration_sec,
+                        time_saved_sec=max(0.0, est_manual - duration_sec),
+                    )
+                )
+            self._update_row_display(row, res)
+        self._progress.setValue(self._progress.value() + 1)
+
+    def _on_scan_finished(self, open_review_after: bool) -> None:
+        self._btn_scan_review.setEnabled(True)
+        self._btn_cancel.setVisible(False)
+        self._progress.setVisible(False)
+        self._save_active_session()
+        self.statusBar().showMessage(tr("Scan complete — ready for review."))
+
+        if self._active_session and open_review_after:
+            reviewable = [i for i, d in enumerate(self._active_session.documents) if d.pages]
+            if reviewable:
+                self._table.selectRow(reviewable[0])
+                self._open_review_studio(start_row=reviewable[0])
+
+    def _selected_doc_rows(self) -> list[int]:
+        return sorted({idx.row() for idx in self._table.selectionModel().selectedRows()})
+
+    def _on_files_table_context_menu(self, pos: QPoint) -> None:
+        if self._active_session is None:
+            return
+        rows = self._selected_doc_rows()
+        if not rows:
+            clicked_row = self._table.rowAt(pos.y())
+            if clicked_row >= 0:
+                rows = [clicked_row]
+        scanned_rows = [
+            r for r in rows
+            if 0 <= r < len(self._active_session.documents) and self._active_session.documents[r].pages
+        ]
+        if not scanned_rows:
+            return
+
+        menu = QMenu(self)
+        act_review = menu.addAction(tr("Review Document")) if len(scanned_rows) == 1 else None
+        act_approve = menu.addAction(
+            tr("Approve Selected ({n})", n=len(scanned_rows)) if len(scanned_rows) > 1 else tr("Approve Document")
+        )
+        act_unapprove = menu.addAction(
+            tr("Mark Selected as Pending ({n})", n=len(scanned_rows))
+            if len(scanned_rows) > 1
+            else tr("Mark as Pending")
+        )
+        chosen = menu.exec(self._table.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if act_review is not None and chosen == act_review:
+            self._open_review_studio(start_row=scanned_rows[0])
+        elif chosen == act_approve:
+            for r in scanned_rows:
+                res = self._active_session.documents[r].result
+                if res.status != "redacted":
+                    res.status = "approved"
+            self._save_active_session()
+        elif chosen == act_unapprove:
+            for r in scanned_rows:
+                res = self._active_session.documents[r].result
+                res.status = "needs_review" if res.review_reasons else "ready_for_review"
+            self._save_active_session()
+
+    def _update_action_buttons(self) -> None:
+        if self._active_session is None:
+            return
+        docs = self._active_session.documents
+        scanned_rows = [i for i, d in enumerate(docs) if d.pages]
+        has_unscanned = any(not d.pages for d in docs)
+
+        if not docs or has_unscanned:
+            self._btn_scan_review.setText(tr("Analyze Documents"))
+            self._btn_scan_review.setToolTip(tr("Detect personal information and rules across your documents"))
+        else:
+            self._btn_scan_review.setText(tr("Review All Documents"))
+            self._btn_scan_review.setToolTip(tr("Open the interactive document reviewer"))
+
+        approved_cnt = sum(
+            1 for d in docs if d.pages and d.result.status in ("approved", "redacted")
+        )
+        self._btn_export_zip.setEnabled(bool(scanned_rows))
+        if approved_cnt > 0:
+            self._btn_export_zip.setText(tr("Export Approved ({n}) (.zip)...", n=approved_cnt))
+            self._btn_export_zip.setToolTip(tr("Export all {n} approved document(s) into one ZIP archive", n=approved_cnt))
+        else:
+            self._btn_export_zip.setText(tr("Export Approved (.zip)..."))
+            self._btn_export_zip.setToolTip(tr("Approve at least one document in Review before exporting"))
+
+    def _open_review_selected(self) -> None:
+        if self._active_session is None:
+            return
+        row = self._table.currentRow()
+        if 0 <= row < len(self._active_session.documents) and self._active_session.documents[row].pages:
+            self._open_review_studio(start_row=row)
+
+    def _open_review_studio(self, start_row: int) -> None:
+        if self._active_session is None:
+            return
+        analyses_by_row: dict[int, DocumentAnalysis] = {}
+        results_by_row: dict[int, FileProcessResult] = {}
+        missing_names: list[str] = []
+        for idx, sdoc in enumerate(self._active_session.documents):
+            if sdoc.pages:
+                fpath = Path(sdoc.input_path)
+                if not fpath.exists():
+                    missing_names.append(fpath.name)
+                    continue
+                analyses_by_row[idx] = DocumentAnalysis(
+                    input_path=fpath,
+                    pages=sdoc.pages,
+                    matches=sdoc.matches,
+                )
+                results_by_row[idx] = sdoc.result
+
+        reviewable_rows = sorted(analyses_by_row.keys())
+        if not reviewable_rows:
+            if missing_names:
+                QMessageBox.warning(
+                    self,
+                    tr("Original File Not Found"),
+                    tr("The original document file(s) could not be found on disk (moved or deleted):\n\n")
+                    + "\n".join(f"• {n}" for n in missing_names[:6]),
+                )
+            return
+        if missing_names:
+            QMessageBox.warning(
+                self,
+                tr("Some Original Files Missing"),
+                tr("Skipped missing file(s) that were moved or deleted from disk:\n\n")
+                + "\n".join(f"• {n}" for n in missing_names[:6]),
+            )
+
+        effective_policy = self._get_effective_policy()
+        default_dir = self._pick_default_export_dir()
+
+        def _sync_back_and_save() -> None:
+            if self._active_session is None:
+                return
+            for r_idx, an in analyses_by_row.items():
+                self._active_session.documents[r_idx].pages = an.pages
+                self._active_session.documents[r_idx].matches = an.matches
+                if r_idx in results_by_row:
+                    self._active_session.documents[r_idx].result.status = results_by_row[r_idx].status
+                self._pipeline._populate_result_counts(
+                    self._active_session.documents[r_idx].result, an, effective_policy
+                )
+            self._save_active_session()
+
+        def _on_file_exported(r_idx: int, res: FileProcessResult) -> None:
+            if self._active_session is None:
+                return
+            self._active_session.documents[r_idx].result = res
+            self._active_session.documents[r_idx].pages = analyses_by_row[r_idx].pages
+            self._active_session.documents[r_idx].matches = analyses_by_row[r_idx].matches
+            self._save_active_session()
+
+        dlg = ReviewStudioDialog(
+            pipeline=self._pipeline,
+            policy=effective_policy,
+            output_dir=default_dir,
+            batch_rows=reviewable_rows,
+            analyses_by_row=analyses_by_row,
+            results_by_row=results_by_row,
+            start_row=start_row,
+            on_file_exported=_on_file_exported,
+            on_learning_updated=_sync_back_and_save,
+            session=self._active_session,
+            on_finish_export_zip=self._export_session_zip,
+            analytics_store=self._analytics,
+            parent=self,
+        )
+        dlg.exec()
+        _sync_back_and_save()
+
+    def _pick_default_export_dir(self) -> Path:
+        if self._active_session:
+            if self._active_session.output_dir:
+                return Path(self._active_session.output_dir)
+            if self._active_session.documents:
+                return Path(self._active_session.documents[0].input_path).parent
+        return Path.home() / "Documents"
+
+    def _export_session_zip(
+        self,
+        _checked: bool = False,
+        *,
+        destination_dir: Optional[Path] = None,
+    ) -> Optional[Path]:
+        if self._active_session is None or not any(d.pages for d in self._active_session.documents):
+            QMessageBox.information(
+                self,
+                tr("Nothing to Export"),
+                tr("Scan at least one document before exporting."),
+            )
+            return None
+
+        approved_indices = [
+            idx
+            for idx, d in enumerate(self._active_session.documents)
+            if d.pages and d.result.status in ("approved", "redacted")
+        ]
+        if not approved_indices:
+            QMessageBox.information(
+                self,
+                tr("No Approved Documents"),
+                tr(
+                    "Only approved documents are included in the ZIP export.\n\n"
+                    "Open a document in 'Review Document' (or 'Scan & Review') and click "
+                    "'Approve Document' for each file you want to export."
+                ),
+            )
+            return None
+
+        if destination_dir is not None:
+            out_dir = destination_dir
+        else:
+            start_dir = self._pick_default_export_dir()
+            chosen_dir = QFileDialog.getExistingDirectory(
+                self,
+                tr("Choose Destination Folder for Exported ZIP"),
+                str(start_dir),
+            )
+            if not chosen_dir:
+                return None
+            out_dir = Path(chosen_dir)
+
+        self._active_session.output_dir = str(out_dir)
+        effective_policy = self._get_effective_policy()
+
+        payload = [
+            (
+                Path(self._active_session.documents[i].input_path),
+                self._active_session.documents[i].pages,
+                self._active_session.documents[i].matches,
+                self._active_session.documents[i].result,
+            )
+            for i in approved_indices
+        ]
+        t_exp0 = time.perf_counter()
+        try:
+            zip_path, updated_results = export_session_to_zip(
+                session_name=self._active_session.name,
+                documents=payload,
+                output_dir=out_dir,
+                policy=effective_policy,
+                include_markdown=effective_policy.export_markdown,
+                include_docx_for_images=effective_policy.export_docx_images,
+                include_docx_for_all=self._active_session.export_docx_all,
+            )
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                tr("Export Failed"),
+                tr("Could not create export archive:\n{exc}", exc=exc),
+            )
+            return None
+        exp_dur = round(time.perf_counter() - t_exp0, 3)
+
+        for pos, doc_idx in enumerate(approved_indices):
+            self._active_session.documents[doc_idx].result = updated_results[pos]
+
+        total_pages = sum(r.page_count for r in updated_results)
+        total_spans = sum(r.redacted_spans_count for r in updated_results)
+        total_sents = sum(r.dropped_sentences_count for r in updated_results)
+        docx_cnt = sum(
+            1
+            for i in approved_indices
+            if Path(self._active_session.documents[i].input_path).suffix.lower()
+            in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp")
+        )
+        self._analytics.record_event(
+            AnalyticsEvent(
+                event_type="export_completed",
+                session_id=self._active_session.id,
+                doc_count=len(approved_indices),
+                page_count=total_pages,
+                final_spans=total_spans,
+                final_sentences=total_sents,
+                export_duration_sec=exp_dur,
+                included_markdown=effective_policy.export_markdown,
+                included_docx_count=docx_cnt if effective_policy.export_docx_images else 0,
+            )
+        )
+
+        self._active_session.last_export_zip_path = str(zip_path)
+        self._save_active_session()
+        self.statusBar().showMessage(
+            tr("Exported {n} approved document(s): {name}", n=len(approved_indices), name=zip_path.name)
+        )
+
+        if destination_dir is None:
+            skipped = len(self._active_session.documents) - len(approved_indices)
+            skip_note = (
+                tr("\n({n} unapproved document(s) were not included.)", n=skipped)
+                if skipped > 0
+                else ""
+            )
+            msg = QMessageBox(self)
+            msg.setWindowTitle(tr("Export Complete"))
+            msg.setIcon(QMessageBox.Icon.Information)
+            msg.setText(
+                tr(
+                    "Saved anonymized archive ({n} approved document(s)):\n{path}{skip_note}\n\n"
+                    "Includes redacted PDFs, extracted anonymized text (.md), "
+                    "Word copies for scanned images, and a summary report.\n\n"
+                    "You can reopen this session anytime to adjust highlights and re-export.",
+                    n=len(approved_indices),
+                    path=zip_path,
+                    skip_note=skip_note,
+                )
+            )
+            btn_open = msg.addButton(tr("Open Folder"), QMessageBox.ButtonRole.ActionRole)
+            msg.addButton(tr("Done"), QMessageBox.ButtonRole.AcceptRole)
+            msg.exec()
+            if msg.clickedButton() == btn_open:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(out_dir.resolve())))
+        return zip_path

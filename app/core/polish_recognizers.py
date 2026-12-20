@@ -1,0 +1,491 @@
+"""Custom high-precision EN/PL Presidio recognizers with mathematical checksum validation."""
+
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+from presidio_analyzer import EntityRecognizer, Pattern, PatternRecognizer, RecognizerResult
+
+
+# ---------------------------------------------------------------------------
+# Checksum validators (pure functions — easy to unit test directly)
+# ---------------------------------------------------------------------------
+
+def is_valid_pesel(raw: str) -> bool:
+    """Validate an 11-digit Polish PESEL (date encoding + weighted checksum)."""
+    digits = re.sub(r"\D", "", raw)
+    if len(digits) != 11:
+        return False
+    nums = [int(c) for c in digits]
+
+    # Validate weighted checksum.
+    weights = [1, 3, 7, 9, 1, 3, 7, 9, 1, 3]
+    total = sum(w * d for w, d in zip(weights, nums[:10]))
+    check = (10 - (total % 10)) % 10
+    if check != nums[10]:
+        return False
+
+    # Validate encoded month & day (supports 1800-2299 century offsets).
+    year_two = nums[0] * 10 + nums[1]
+    raw_month = nums[2] * 10 + nums[3]
+    day = nums[4] * 10 + nums[5]
+
+    if 1 <= raw_month <= 12:
+        century, month = 1900, raw_month
+    elif 21 <= raw_month <= 32:
+        century, month = 2000, raw_month - 20
+    elif 41 <= raw_month <= 52:
+        century, month = 2100, raw_month - 40
+    elif 61 <= raw_month <= 72:
+        century, month = 2200, raw_month - 60
+    elif 81 <= raw_month <= 92:
+        century, month = 1800, raw_month - 80
+    else:
+        return False
+
+    year = century + year_two
+    is_leap = (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+    days_in_month = [31, 29 if is_leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    return 1 <= day <= days_in_month[month - 1]
+
+
+def is_valid_nip(raw: str) -> bool:
+    """Validate a 10-digit Polish NIP tax identification number."""
+    cleaned = re.sub(r"^PL", "", raw.strip(), flags=re.IGNORECASE)
+    digits = re.sub(r"\D", "", cleaned)
+    if len(digits) != 10:
+        return False
+    nums = [int(c) for c in digits]
+    if all(d == 0 for d in nums):
+        return False
+    weights = [6, 5, 7, 2, 3, 4, 5, 6, 7]
+    total = sum(w * d for w, d in zip(weights, nums[:9]))
+    check = total % 11
+    return check != 10 and check == nums[9]
+
+
+def is_valid_regon(raw: str) -> bool:
+    """Validate a 9-digit or 14-digit Polish REGON business number."""
+    digits = re.sub(r"\D", "", raw)
+    if len(digits) not in (9, 14):
+        return False
+    nums = [int(c) for c in digits]
+    if all(d == 0 for d in nums):
+        return False
+
+    w9 = [8, 9, 2, 3, 4, 5, 6, 7]
+    c9 = sum(w * d for w, d in zip(w9, nums[:8])) % 11
+    if c9 == 10:
+        c9 = 0
+    if c9 != nums[8]:
+        return False
+
+    if len(digits) == 9:
+        return True
+
+    w14 = [2, 4, 8, 5, 0, 9, 7, 3, 6, 1, 2, 4, 8]
+    c14 = sum(w * d for w, d in zip(w14, nums[:13])) % 11
+    if c14 == 10:
+        c14 = 0
+    return c14 == nums[13]
+
+
+def is_valid_polish_id_card(raw: str) -> bool:
+    """Validate Polish national ID card number (Dowod osobisty: 3 letters + 6 digits)."""
+    cleaned = re.sub(r"[\s\-]", "", raw.strip().upper())
+    if not re.fullmatch(r"[A-Z]{3}\d{6}", cleaned):
+        return False
+    letter_vals = {chr(ord("A") + i): 10 + i for i in range(26)}
+    weights = [7, 3, 1, 9, 7, 3, 1, 7, 3]
+    values = [letter_vals[c] for c in cleaned[:3]] + [int(c) for c in cleaned[3:]]
+    total = sum(w * v for w, v in zip(weights, values))
+    return total % 10 == 0
+
+
+def is_valid_polish_nrb_or_iban(raw: str) -> bool:
+    """Validate Polish 26-digit NRB or PL + 26-digit IBAN via ISO 7064 MOD-97."""
+    cleaned = re.sub(r"[\s\-]", "", raw.strip().upper())
+    if re.fullmatch(r"\d{26}", cleaned):
+        iban = "PL" + cleaned
+    elif re.fullmatch(r"PL\d{26}", cleaned):
+        iban = cleaned
+    else:
+        return False
+
+    rearranged = iban[4:] + iban[:4]
+    numeric_str = "".join(str(ord(ch) - 55) if ch.isalpha() else ch for ch in rearranged)
+    remainder = 0
+    for ch in numeric_str:
+        remainder = (remainder * 10 + int(ch)) % 97
+    return remainder == 1
+
+
+# ---------------------------------------------------------------------------
+# Presidio PatternRecognizer subclasses
+# ---------------------------------------------------------------------------
+
+class PolishPeselRecognizer(PatternRecognizer):
+    """Detects and checksum-validates Polish PESEL numbers."""
+
+    def __init__(self, supported_language: str = "pl") -> None:
+        patterns = [
+            Pattern(
+                name="pesel_11_digits",
+                regex=r"(?<!\d)\d{11}(?!\d)",
+                score=0.85,
+            )
+        ]
+        super().__init__(
+            supported_entity="PL_PESEL",
+            supported_language=supported_language,
+            patterns=patterns,
+            context=["pesel", "nr pesel", "numer pesel", "personal id", "national id"],
+            name=f"PolishPeselRecognizer_{supported_language}",
+        )
+
+    def validate_result(self, pattern_text: str) -> Optional[bool]:
+        return is_valid_pesel(pattern_text)
+
+
+class PolishNipRecognizer(PatternRecognizer):
+    """Detects and checksum-validates Polish NIP tax numbers."""
+
+    def __init__(self, supported_language: str = "pl") -> None:
+        patterns = [
+            Pattern(
+                name="nip_formatted",
+                regex=r"(?i)\b(?:PL\s?)?(?:\d{3}[-\s]\d{3}[-\s]\d{2}[-\s]\d{2}|\d{3}[-\s]\d{2}[-\s]\d{2}[-\s]\d{3}|\d{10})\b",
+                score=0.75,
+            )
+        ]
+        super().__init__(
+            supported_entity="PL_NIP",
+            supported_language=supported_language,
+            patterns=patterns,
+            context=["nip", "vat", "tax id", "podatnika", "vat-ue", "numer nip"],
+            name=f"PolishNipRecognizer_{supported_language}",
+        )
+
+    def validate_result(self, pattern_text: str) -> Optional[bool]:
+        return is_valid_nip(pattern_text)
+
+
+class PolishRegonRecognizer(PatternRecognizer):
+    """Detects and checksum-validates Polish REGON numbers (9 or 14 digits)."""
+
+    def __init__(self, supported_language: str = "pl") -> None:
+        patterns = [
+            Pattern(
+                name="regon_14",
+                regex=r"(?<!\d)\d{14}(?!\d)",
+                score=0.65,
+            ),
+            Pattern(
+                name="regon_9_labeled",
+                regex=r"(?i)(?<=REGON[:\s]{1,4})\d{9}(?!\d)",
+                score=0.85,
+            ),
+            Pattern(
+                name="regon_9_raw",
+                regex=r"(?<!\d)\d{9}(?!\d)",
+                score=0.25,  # Requires context boost so 9-digit phones aren't flagged as REGON
+            ),
+        ]
+        super().__init__(
+            supported_entity="PL_REGON",
+            supported_language=supported_language,
+            patterns=patterns,
+            context=["regon", "nr regon", "numer regon", "statystyczny"],
+            name=f"PolishRegonRecognizer_{supported_language}",
+        )
+
+    def validate_result(self, pattern_text: str) -> Optional[bool]:
+        return is_valid_regon(pattern_text)
+
+
+class PolishIdCardRecognizer(PatternRecognizer):
+    """Detects and checksum-validates Polish ID card numbers (Dowod osobisty)."""
+
+    def __init__(self, supported_language: str = "pl") -> None:
+        patterns = [
+            Pattern(
+                name="pl_id_card",
+                regex=r"\b[A-Z]{3}[\s\-]?\d{6}\b",
+                score=0.85,
+            )
+        ]
+        super().__init__(
+            supported_entity="PL_ID_CARD",
+            supported_language=supported_language,
+            patterns=patterns,
+            context=["dowód", "dowod", "osobisty", "seria", "nr dowodu", "id card", "identity card"],
+            name=f"PolishIdCardRecognizer_{supported_language}",
+        )
+
+    def validate_result(self, pattern_text: str) -> Optional[bool]:
+        return is_valid_polish_id_card(pattern_text)
+
+
+class PolishNrbIbanRecognizer(PatternRecognizer):
+    """Detects Polish 26-digit NRB / PL IBAN bank account numbers with MOD-97 validation."""
+
+    def __init__(self, supported_language: str = "pl") -> None:
+        patterns = [
+            Pattern(
+                name="pl_nrb_iban_grouped",
+                regex=r"(?i)\b(?:PL\s?)?\d{2}(?:[\s\-]?\d{4}){6}\b",
+                score=0.90,
+            ),
+        ]
+        super().__init__(
+            supported_entity="IBAN_CODE",
+            supported_language=supported_language,
+            patterns=patterns,
+            context=["iban", "konto", "rachunek", "nr konta", "account", "bank", "nrb", "przelew"],
+            name=f"PolishNrbIbanRecognizer_{supported_language}",
+        )
+
+    def validate_result(self, pattern_text: str) -> Optional[bool]:
+        return is_valid_polish_nrb_or_iban(pattern_text)
+
+
+class PolishPostalCodeRecognizer(PatternRecognizer):
+    """Detects Polish postal codes (XX-XXX) when supported by address/location context."""
+
+    def __init__(self, supported_language: str = "pl") -> None:
+        patterns = [
+            Pattern(
+                name="pl_postal_code",
+                regex=r"(?<!\d)\d{2}-\d{3}(?!\d)",
+                score=0.45,
+            )
+        ]
+        super().__init__(
+            supported_entity="PL_POSTAL_CODE",
+            supported_language=supported_language,
+            patterns=patterns,
+            context=[
+                "ul.", "al.", "os.", "pl.", "kod", "pocztowy", "adres", "zam.",
+                "warszawa", "kraków", "krakow", "wrocław", "wroclaw", "gdańsk",
+                "gdansk", "poznań", "poznan", "łódź", "lodz", "katowice", "poland", "polska",
+            ],
+            name=f"PolishPostalCodeRecognizer_{supported_language}",
+        )
+
+
+class PolishPhoneRecognizer(PatternRecognizer):
+    """Detects Polish, UK, US, and international EU phone numbers as complete unbroken spans."""
+
+    def __init__(self, supported_language: str = "pl") -> None:
+        patterns = [
+            # International format: +44 20 7946 0958, +1-212-555-0199, (+48) 600-111-222, 0048 500 123 456, +48601234567
+            Pattern(
+                name="intl_phone_full",
+                regex=r"(?<![\dA-Za-z])(?:\(?(?:\+|00)\d{1,3}\)?[\s\-\.]?)(?:\(\d{1,4}\)[\s\-\.]?)?(?:\d{2,4}[\s\-\.]?){2,4}\d{2,4}(?!\d)",
+                score=0.92,
+            ),
+            # Parenthesized area code: (212) 555-0147, (415) 890-3344, (022) 654-32-10
+            Pattern(
+                name="paren_area_phone",
+                regex=r"(?<!\d)\(\d{2,4}\)[\s\-\.]?\d{3,4}[\s\-\.]?\d{2,4}(?:[\s\-\.]?\d{2})?(?!\d)",
+                score=0.90,
+            ),
+            # Polish landline: 22 654 32 10 or 22-654-32-10
+            Pattern(
+                name="pl_landline",
+                regex=r"(?<!\d)\d{2}[\s\-]\d{3}[\s\-]\d{2}[\s\-]\d{2}(?!\d)",
+                score=0.82,
+            ),
+            # Polish 9-digit mobile grouped: 501 234 567 or 602-777-888
+            Pattern(
+                name="pl_phone_local_grouped",
+                regex=r"(?<!\d)\d{3}[\s\-]\d{3}[\s\-]\d{3}(?!\d)",
+                score=0.78,
+            ),
+            # US / North American 10-digit local phone: 212-555-0194 or 415.555.0163
+            Pattern(
+                name="us_local_phone",
+                regex=r"(?<!\d)[2-9]\d{2}[\-\.]\d{3}[\-\.]\d{4}(?!\d)",
+                score=0.82,
+            ),
+            # UK local mobile/landline: 07700 900412 or 020 7946 0958
+            Pattern(
+                name="uk_local_phone",
+                regex=r"(?<!\d)(?:07\d{3}[\s\-]?\d{6}|0\d{2,3}[\s\-]\d{3,4}[\s\-]\d{4})(?!\d)",
+                score=0.82,
+            ),
+        ]
+        super().__init__(
+            supported_entity="PHONE_NUMBER",
+            supported_language=supported_language,
+            patterns=patterns,
+            context=[
+                "tel", "tel.", "telefon", "kom", "kom.", "phone", "mobile", "kontakt",
+                "call", "office", "direct", "emergency", "stacjonarny", "fax",
+            ],
+            name=f"PolishPhoneRecognizer_{supported_language}",
+        )
+
+    def validate_result(self, pattern_text: str) -> Optional[bool]:
+        digits = re.sub(r"\D", "", pattern_text)
+        # Reject too-short numbers, dates (YYYY-MM-DD / DD-MM-YYYY), and overly long bank accounts.
+        if not (9 <= len(digits) <= 15):
+            return False
+        if re.fullmatch(r"\d{4}[\-\./]\d{2}[\-\./]\d{2}", pattern_text.strip()):
+            return False
+        if re.fullmatch(r"\d{2}[\-\./]\d{2}[\-\./]\d{4}", pattern_text.strip()):
+            return False
+        return True
+
+
+class RobustSsnRecognizer(PatternRecognizer):
+    """Detects US SSN (XXX-XX-XXXX) reliably when labeled or in standard dashed format."""
+
+    def __init__(self, supported_language: str = "en") -> None:
+        patterns = [
+            Pattern(
+                name="us_ssn_dashed",
+                regex=r"(?<!\d)(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?!\d)",
+                score=0.75,
+            )
+        ]
+        super().__init__(
+            supported_entity="US_SSN",
+            supported_language=supported_language,
+            patterns=patterns,
+            context=["ssn", "social security", "tax", "tin"],
+            name=f"RobustSsnRecognizer_{supported_language}",
+        )
+
+
+class RobustEmailRecognizer(PatternRecognizer):
+    """High-recall offline email recognizer for EN+PL (handles parentheses, hyphens, & OCR quirks)."""
+
+    def __init__(self, supported_language: str = "pl") -> None:
+        patterns = [
+            Pattern(
+                name="robust_email",
+                regex=r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9][A-Za-z0-9.\-]*\.[A-Za-z]{2,}(?![A-Za-z0-9])",
+                score=0.95,
+            )
+        ]
+        super().__init__(
+            supported_entity="EMAIL_ADDRESS",
+            supported_language=supported_language,
+            patterns=patterns,
+            context=["email", "e-mail", "mail", "adres", "kontakt", "contact"],
+            name=f"RobustEmailRecognizer_{supported_language}",
+        )
+
+
+class LabeledPolishPeselRecognizer(EntityRecognizer):
+    """OCR-resilient recognizer for explicitly labeled 'PESEL: <11 digits>' even if OCR misreads 1 digit."""
+
+    _RE = re.compile(r"(?i)\bPESEL\s*(?:nr|no\.?)?\s*[:\-]?\s*(\d{11})(?!\d)")
+
+    def __init__(self, supported_language: str = "pl") -> None:
+        super().__init__(
+            supported_entities=["PL_PESEL"],
+            supported_language=supported_language,
+            name=f"LabeledPolishPeselRecognizer_{supported_language}",
+        )
+
+    def load(self) -> None:
+        return None
+
+    def analyze(self, text: str, entities: list[str], nlp_artifacts=None) -> list[RecognizerResult]:
+        if "PL_PESEL" not in entities:
+            return []
+        hits: list[RecognizerResult] = []
+        for m in self._RE.finditer(text):
+            score = 0.95 if is_valid_pesel(m.group(1)) else 0.80
+            hits.append(
+                RecognizerResult(
+                    entity_type="PL_PESEL",
+                    start=m.start(1),
+                    end=m.end(1),
+                    score=score,
+                )
+            )
+        return hits
+
+
+class StreetAddressRecognizer(PatternRecognizer):
+    """Detects Polish (ul./al./pl./os.) and English (Street/Avenue/Road/Terrace/etc.) street addresses."""
+
+    def __init__(self, supported_language: str = "en") -> None:
+        patterns = [
+            # Polish street / estate / avenue / square address: ul. Marszałkowska 142/18, os. Przyjaźni 12 lok. 4
+            Pattern(
+                name="pl_street_address",
+                regex=(
+                    r"(?<!\w)(?:ul\.|al\.|pl\.|os\.)\s+"
+                    r"[A-ZĄĆĘŁŃÓŚŹŻ][A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż.\-]*"
+                    r"(?:\s+[A-ZĄĆĘŁŃÓŚŹŻ][A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż.\-]*){0,3}"
+                    r"\s+\d+[A-Za-z]?(?:[/\-]\d+[A-Za-z]?)?"
+                    r"(?:\s*(?:lok\.|m\.)\s*\d+[A-Za-z]?)?"
+                ),
+                score=0.88,
+            ),
+            # English street address: 221B Baker Street, 14 High Street, Flat 3B, 742 Evergreen Terrace, Apt 4B
+            Pattern(
+                name="en_street_address",
+                regex=(
+                    r"(?<!\w)\d{1,5}[A-Za-z]?\s+"
+                    r"(?:[A-Z][a-zA-Z0-9'\-]+\s+){1,3}"
+                    r"(?:Street|St\.?|Avenue|Ave\.?|Road|Rd\.?|Boulevard|Blvd\.?|Drive|Dr\.?|"
+                    r"Lane|Ln\.?|Terrace|Court|Ct\.?|Way|Place|Square|Sq\.?|Crescent|Close|Gardens|Parkway)\b"
+                    r"(?:,\s*(?:Apt\.?|Flat|Suite|Ste\.?|Unit)\s*[A-Za-z0-9\-]+)?"
+                ),
+                score=0.85,
+            ),
+        ]
+        super().__init__(
+            supported_entity="LOCATION",
+            supported_language=supported_language,
+            patterns=patterns,
+            context=["adres", "address", "zam.", "zamieszkania", "property", "home", "office", "doręczeń", "lokal"],
+            name=f"StreetAddressRecognizer_{supported_language}",
+        )
+
+
+class UkPostcodeRecognizer(PatternRecognizer):
+    """Detects standard UK Royal Mail postcodes (e.g. SW1A 1AA, EC2R 8AH, NW1 6XE)."""
+
+    def __init__(self, supported_language: str = "en") -> None:
+        patterns = [
+            Pattern(
+                name="uk_postcode",
+                regex=r"\b(?:[A-Z]{1,2}\d[A-Z\d]?|ASCN|STHL|TDCU|BBND|BIQQ|FIQQ|PCRN|SIQQ|TKCA)\s+\d[ABD-HJLNP-UW-Z]{2}\b",
+                score=0.85,
+            )
+        ]
+        super().__init__(
+            supported_entity="LOCATION",
+            supported_language=supported_language,
+            patterns=patterns,
+            context=["postcode", "london", "uk", "united kingdom", "address", "street", "road", "flat"],
+            name=f"UkPostcodeRecognizer_{supported_language}",
+        )
+
+
+def build_custom_recognizers(languages: list[str]) -> list[EntityRecognizer]:
+    """Instantiate custom EN/PL recognizers registered for every active language."""
+    recognizers: list[EntityRecognizer] = []
+    for lang in languages:
+        recognizers.extend([
+            RobustEmailRecognizer(supported_language=lang),
+            RobustSsnRecognizer(supported_language=lang),
+            PolishPeselRecognizer(supported_language=lang),
+            LabeledPolishPeselRecognizer(supported_language=lang),
+            PolishNipRecognizer(supported_language=lang),
+            PolishRegonRecognizer(supported_language=lang),
+            PolishIdCardRecognizer(supported_language=lang),
+            PolishNrbIbanRecognizer(supported_language=lang),
+            PolishPostalCodeRecognizer(supported_language=lang),
+            PolishPhoneRecognizer(supported_language=lang),
+            StreetAddressRecognizer(supported_language=lang),
+            UkPostcodeRecognizer(supported_language=lang),
+        ])
+    return recognizers
