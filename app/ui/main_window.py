@@ -256,24 +256,32 @@ class SessionScanWorker(QThread):
 
         has_active_logos = any(t.enabled and t.image_b64 for t in self._policy.logo_templates)
         file_fractions: dict[int, float] = {idx: 0.0 for idx in work_indices}
+        file_stage_ratios: dict[int, dict[str, float]] = {
+            idx: {"ocr": 0.0, "detect": 0.0, "logos": 0.0} for idx in work_indices
+        }
 
-        def _stage_to_frac(stage: str, cur: int, tot: int) -> float:
+        def _update_file_frac(idx: int, stage: str, cur: int, tot: int) -> float:
             ratio = min(1.0, max(0.0, float(cur) / float(max(1, tot))))
             if stage == "loading_models":
-                return 0.02
-            if self._reanalyze_cached_only:
-                if stage == "detect":
-                    return (0.05 + 0.60 * ratio) if has_active_logos else (0.05 + 0.90 * ratio)
-                if stage == "logos":
-                    return 0.65 + 0.32 * ratio
-                return 0.5
+                return max(file_fractions.get(idx, 0.0), 0.02)
+            st = file_stage_ratios.setdefault(idx, {"ocr": 0.0, "detect": 0.0, "logos": 0.0})
             if stage in ("extract", "ocr"):
-                return (0.05 + 0.65 * ratio) if has_active_logos else (0.05 + 0.75 * ratio)
-            if stage == "detect":
-                return (0.70 + 0.18 * ratio) if has_active_logos else (0.80 + 0.17 * ratio)
-            if stage == "logos":
-                return 0.88 + 0.10 * ratio
-            return 0.05
+                st["ocr"] = max(st["ocr"], ratio)
+            elif stage == "detect":
+                st["detect"] = max(st["detect"], ratio)
+            elif stage == "logos":
+                st["logos"] = max(st["logos"], ratio)
+
+            if self._reanalyze_cached_only:
+                if has_active_logos:
+                    val = 0.04 + 0.60 * st["detect"] + 0.34 * st["logos"]
+                else:
+                    val = 0.04 + 0.94 * st["detect"]
+            elif has_active_logos:
+                val = 0.03 + 0.65 * st["ocr"] + 0.17 * st["detect"] + 0.13 * st["logos"]
+            else:
+                val = 0.03 + 0.77 * st["ocr"] + 0.18 * st["detect"]
+            return max(file_fractions.get(idx, 0.0), min(0.98, val))
 
         def _process_one(idx: int) -> None:
             if self._cancelled:
@@ -287,7 +295,7 @@ class SessionScanWorker(QThread):
                 if self._cancelled:
                     return
                 with self._progress_lock:
-                    file_fractions[idx] = max(file_fractions.get(idx, 0.0), _stage_to_frac(stage, cur, tot))
+                    file_fractions[idx] = _update_file_frac(idx, stage, cur, tot)
                     permille = self._compute_overall_permille(file_fractions, total_work)
                 self.file_stage_progress.emit(self.session_id, idx, stage, cur, tot, fname, permille)
 

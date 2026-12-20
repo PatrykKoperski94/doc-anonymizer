@@ -99,6 +99,7 @@ class OcrEngine:
             max_workers if (max_workers and max_workers > 0) else None
         )
         self._pool: queue.PriorityQueue[_OcrSlot] = queue.PriorityQueue()
+        self._gpu_ready_event = threading.Event()
         self._created_count: int = 0
         self._gpu_slot_created: bool = False
         self._pool_lock = threading.Lock()
@@ -131,6 +132,7 @@ class OcrEngine:
             # Drain idle pool so fresh instances reflect new worker/GPU configuration.
             self._generation += 1
             self._pool = queue.PriorityQueue()
+            self._gpu_ready_event.clear()
             self._created_count = 0
             self._gpu_slot_created = False
 
@@ -160,12 +162,37 @@ class OcrEngine:
 
         return RapidOCR(**kwargs)
 
-    def _acquire_slot(self) -> tuple[_OcrSlot, int]:
+    def _acquire_slot(self, prefer_gpu_only: bool = False) -> tuple[_OcrSlot, int]:
         with self._pool_lock:
             gen = self._generation
             pool = self._pool
+            gpu_active = self._use_gpu and not self._dml_failed and has_directml_support()
+
+        # Adaptive GPU-first tail scheduling: on the final 1-2 pages of a document, briefly wait for
+        # the fast DirectML GPU slot (~0.2s) instead of handing the tail page to a 2s CPU worker.
+        if prefer_gpu_only and gpu_active:
+            if self._gpu_slot_created:
+                self._gpu_ready_event.wait(timeout=1.5)
+            try:
+                slot = pool.get_nowait()
+                if slot.is_gpu:
+                    self._gpu_ready_event.clear()
+                    return slot, gen
+                # Put CPU slot back if GPU wasn't at the front yet, wait briefly for GPU, else fall through
+                pool.put(slot)
+                if self._gpu_slot_created and self._gpu_ready_event.wait(timeout=1.0):
+                    slot2 = pool.get_nowait()
+                    if slot2.is_gpu:
+                        self._gpu_ready_event.clear()
+                    return slot2, gen
+            except queue.Empty:
+                pass
+
         try:
-            return pool.get_nowait(), gen
+            slot = pool.get_nowait()
+            if slot.is_gpu:
+                self._gpu_ready_event.clear()
+            return slot, gen
         except queue.Empty:
             pass
 
@@ -204,13 +231,18 @@ class OcrEngine:
                 raise
 
         # Pool is at capacity — wait for the highest-priority idle worker (GPU returned with prio 0).
-        return pool.get(), gen
+        slot = pool.get()
+        if slot.is_gpu:
+            self._gpu_ready_event.clear()
+        return slot, gen
 
     def _release_slot(self, slot: _OcrSlot, gen: int) -> None:
         with self._pool_lock:
             if self._generation != gen:
                 return
             self._pool.put(slot)
+            if slot.is_gpu:
+                self._gpu_ready_event.set()
 
     def _ensure_loaded(self) -> None:
         if self._created_count > 0:
@@ -234,6 +266,7 @@ class OcrEngine:
         page_width_pts: float,
         page_height_pts: float,
         force_cpu: bool = False,
+        prefer_gpu_only: bool = False,
     ) -> tuple[str, list[WordSpan], float]:
         """Run OCR on a rasterized page and return (full_text, word_spans_in_pdf_pts, mean_conf)."""
         if isinstance(image, Image.Image):
@@ -252,7 +285,7 @@ class OcrEngine:
             cpu_eng = self._create_instance(use_dml=False)
             result, _ = cpu_eng(img_arr)
         else:
-            slot, gen = self._acquire_slot()
+            slot, gen = self._acquire_slot(prefer_gpu_only=prefer_gpu_only)
             try:
                 try:
                     result, _ = slot.engine(img_arr)

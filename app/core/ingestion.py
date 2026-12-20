@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import queue
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -117,9 +119,21 @@ def _recognize_with_safe_fallback(
     width_pts: float,
     height_pts: float,
     force_cpu: bool = False,
+    prefer_gpu_only: bool = False,
 ) -> tuple[str, list[WordSpan], float]:
     """Run OCR, automatically retrying once on CPU + downscaled image if the first attempt fails."""
     try:
+        if prefer_gpu_only:
+            try:
+                return ocr_engine.recognize_image(
+                    rgb_arr,
+                    page_width_pts=width_pts,
+                    page_height_pts=height_pts,
+                    force_cpu=force_cpu,
+                    prefer_gpu_only=True,
+                )
+            except TypeError:
+                pass
         return ocr_engine.recognize_image(
             rgb_arr,
             page_width_pts=width_pts,
@@ -234,19 +248,24 @@ def extract_single_page(
                 pass
 
 
-def extract_pages(
+def stream_extract_pages(
     doc: fitz.Document,
     ocr_engine: OcrEngine,
     ocr_dpi: int = 200,
     force_ocr: bool = False,
+    on_page_ready: Optional[Callable[[PageContent], None]] = None,
     on_page_progress: Optional[Callable[[int, int, str], None]] = None,
     max_workers: Optional[int] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> list[PageContent]:
-    """Extract normalized PageContent (text + exact word boxes + sentences) for every page.
+    """Continuous streaming page extractor with ZERO chunk barriers.
 
-    Errors on any individual page are isolated into `PageContent.error_message` (after an
-    automatic safe-CPU retry) instead of killing the entire document.
+    - Producer (caller thread, sole owner of `fitz.Document`) extracts digital pages instantly and
+      pre-renders scanned pages continuously into a RAM-bounded queue (`maxsize = workers * 2`).
+    - Consumer pool pulls scanned pages nonstop (no chunk-tail stalls!) with adaptive GPU-first
+      scheduling on the final tail page so the fast DirectML GPU never idles waiting for CPU.
+    - Immediately calls `on_page_ready(page)` as each page completes so downstream PII/NER can
+      overlap in parallel with ongoing OCR!
     """
     total = doc.page_count
     if total == 0:
@@ -268,139 +287,164 @@ def extract_pages(
                 isolate_errors=True,
             )
             pages_out.append(p)
+            if on_page_ready is not None:
+                on_page_ready(p)
             if on_page_progress is not None:
                 on_page_progress(len(pages_out), total, "ocr" if p.is_scanned else "extract")
         return pages_out
 
     results: list[Optional[PageContent]] = [None] * total
+    done_lock = threading.Lock()
     completed_count = 0
-    chunk_size = max(4, workers * 3)
-    pending_ocr: list[tuple[int, float, float, np.ndarray]] = []
 
-    def _run_ocr_task(task: tuple[int, float, float, np.ndarray]) -> PageContent:
-        p_idx, w_pts, h_pts, img_arr = task
-        try:
-            text, words, mean_conf = _recognize_with_safe_fallback(
-                ocr_engine,
-                img_arr,
-                width_pts=w_pts,
-                height_pts=h_pts,
-            )
-            sentences = split_sentences(text, page_index=p_idx, words=words)
-            return PageContent(
-                page_index=p_idx,
-                width=w_pts,
-                height=h_pts,
-                text=text,
-                is_scanned=True,
-                ocr_confidence=mean_conf,
-                rotation=0,
-                error_message=None,
-                words=words,
-                sentences=sentences,
-            )
-        except Exception as exc:
-            return PageContent(
-                page_index=p_idx,
-                width=w_pts,
-                height=h_pts,
-                text="",
-                is_scanned=True,
-                ocr_confidence=0.0,
-                rotation=0,
-                error_message=summarize_exception(exc),
-                words=[],
-                sentences=[],
-            )
+    # Bounded queue keeps peak rasterization RAM modest (~workers*2 pages) while keeping GPU 100% fed!
+    work_q: queue.Queue[Optional[tuple[int, float, float, np.ndarray, bool]]] = queue.Queue(
+        maxsize=max(4, workers * 2)
+    )
 
-    def _flush_ocr_chunk() -> None:
+    def _emit_ready(page_obj: PageContent, stage: str) -> None:
         nonlocal completed_count
-        if not pending_ocr:
-            return
-        chunk = list(pending_ocr)
-        pending_ocr.clear()
-        n_threads = min(workers, len(chunk))
-        with ThreadPoolExecutor(max_workers=n_threads) as pool:
-            futures = {pool.submit(_run_ocr_task, task): task[0] for task in chunk}
-            for fut in as_completed(futures):
-                p_idx = futures[fut]
-                try:
-                    page_obj = fut.result()
-                except Exception as exc:
-                    page_obj = PageContent(
-                        page_index=p_idx,
-                        width=595.0,
-                        height=842.0,
-                        text="",
-                        is_scanned=True,
-                        ocr_confidence=0.0,
-                        rotation=0,
-                        error_message=summarize_exception(exc),
-                        words=[],
-                        sentences=[],
-                    )
-                results[page_obj.page_index] = page_obj
-                completed_count += 1
-                if on_page_progress is not None:
-                    on_page_progress(completed_count, total, "ocr")
+        with done_lock:
+            results[page_obj.page_index] = page_obj
+            completed_count += 1
+            cur_done = completed_count
+        if on_page_ready is not None:
+            on_page_ready(page_obj)
+        if on_page_progress is not None:
+            on_page_progress(cur_done, total, stage)
 
-    for page_idx in range(total):
-        if cancel_check is not None and cancel_check():
-            break
-        width_pts, height_pts = 595.0, 842.0
-        try:
-            page = doc[page_idx]
-            rect = page.rect
-            width_pts, height_pts = float(rect.width), float(rect.height)
-
-            digital_words = [] if force_ocr else page.get_text("words", sort=True)
-            joined_preview = "".join(w[4] for w in digital_words)
-            has_garbled_glyphs = joined_preview.count("\ufffd") > max(3, len(joined_preview) * 0.05)
-
-            if not force_ocr and len(joined_preview.strip()) >= 15 and not has_garbled_glyphs:
-                text, words = _build_digital_page_text(digital_words)
-                sentences = split_sentences(text, page_index=page_idx, words=words)
-                results[page_idx] = PageContent(
-                    page_index=page_idx,
-                    width=width_pts,
-                    height=height_pts,
+    def _ocr_worker_loop() -> None:
+        while True:
+            item = work_q.get()
+            if item is None:
+                work_q.task_done()
+                return
+            p_idx, w_pts, h_pts, img_arr, is_tail = item
+            try:
+                if cancel_check is not None and cancel_check():
+                    continue
+                text, words, mean_conf = _recognize_with_safe_fallback(
+                    ocr_engine,
+                    img_arr,
+                    width_pts=w_pts,
+                    height_pts=h_pts,
+                    prefer_gpu_only=is_tail,
+                )
+                sentences = split_sentences(text, page_index=p_idx, words=words)
+                page_obj = PageContent(
+                    page_index=p_idx,
+                    width=w_pts,
+                    height=h_pts,
                     text=text,
-                    is_scanned=False,
-                    ocr_confidence=1.0,
+                    is_scanned=True,
+                    ocr_confidence=mean_conf,
                     rotation=0,
                     error_message=None,
                     words=words,
                     sentences=sentences,
                 )
-                completed_count += 1
-                if on_page_progress is not None:
-                    on_page_progress(completed_count, total, "extract")
-            else:
-                rgb_arr = _render_page_rgb_safe(page, dpi=ocr_dpi)
-                pending_ocr.append((page_idx, width_pts, height_pts, rgb_arr))
-                if len(pending_ocr) >= chunk_size:
-                    _flush_ocr_chunk()
-        except Exception as exc:
-            results[page_idx] = PageContent(
-                page_index=page_idx,
-                width=width_pts,
-                height=height_pts,
-                text="",
-                is_scanned=True,
-                ocr_confidence=0.0,
-                rotation=0,
-                error_message=summarize_exception(exc),
-                words=[],
-                sentences=[],
-            )
-            completed_count += 1
-            if on_page_progress is not None:
-                on_page_progress(completed_count, total, "ocr")
+            except Exception as exc:
+                page_obj = PageContent(
+                    page_index=p_idx,
+                    width=w_pts,
+                    height=h_pts,
+                    text="",
+                    is_scanned=True,
+                    ocr_confidence=0.0,
+                    rotation=0,
+                    error_message=summarize_exception(exc),
+                    words=[],
+                    sentences=[],
+                )
+            finally:
+                work_q.task_done()
+            _emit_ready(page_obj, "ocr")
 
-    if not (cancel_check is not None and cancel_check()):
-        _flush_ocr_chunk()
+    n_threads = min(workers, total)
+    with ThreadPoolExecutor(max_workers=n_threads) as pool:
+        worker_futs = [pool.submit(_ocr_worker_loop) for _ in range(n_threads)]
+        try:
+            for page_idx in range(total):
+                if cancel_check is not None and cancel_check():
+                    break
+                width_pts, height_pts = 595.0, 842.0
+                try:
+                    page = doc[page_idx]
+                    rect = page.rect
+                    width_pts, height_pts = float(rect.width), float(rect.height)
+
+                    digital_words = [] if force_ocr else page.get_text("words", sort=True)
+                    joined_preview = "".join(w[4] for w in digital_words)
+                    has_garbled_glyphs = joined_preview.count("\ufffd") > max(3, len(joined_preview) * 0.05)
+
+                    if not force_ocr and len(joined_preview.strip()) >= 15 and not has_garbled_glyphs:
+                        text, words = _build_digital_page_text(digital_words)
+                        sentences = split_sentences(text, page_index=page_idx, words=words)
+                        _emit_ready(
+                            PageContent(
+                                page_index=page_idx,
+                                width=width_pts,
+                                height=height_pts,
+                                text=text,
+                                is_scanned=False,
+                                ocr_confidence=1.0,
+                                rotation=0,
+                                error_message=None,
+                                words=words,
+                                sentences=sentences,
+                            ),
+                            "extract",
+                        )
+                    else:
+                        rgb_arr = _render_page_rgb_safe(page, dpi=ocr_dpi)
+                        # Mark the final page of a multi-page doc as tail so GPU grabs it first
+                        is_tail = (page_idx >= total - 1) and (total >= 3)
+                        work_q.put((page_idx, width_pts, height_pts, rgb_arr, is_tail))
+                except Exception as exc:
+                    _emit_ready(
+                        PageContent(
+                            page_index=page_idx,
+                            width=width_pts,
+                            height=height_pts,
+                            text="",
+                            is_scanned=True,
+                            ocr_confidence=0.0,
+                            rotation=0,
+                            error_message=summarize_exception(exc),
+                            words=[],
+                            sentences=[],
+                        ),
+                        "ocr",
+                    )
+        finally:
+            for _ in range(n_threads):
+                work_q.put(None)
+            for fut in worker_futs:
+                fut.result()
 
     return [p for p in results if p is not None]
+
+
+def extract_pages(
+    doc: fitz.Document,
+    ocr_engine: OcrEngine,
+    ocr_dpi: int = 200,
+    force_ocr: bool = False,
+    on_page_progress: Optional[Callable[[int, int, str], None]] = None,
+    max_workers: Optional[int] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> list[PageContent]:
+    """Extract normalized PageContent (text + exact word boxes + sentences) for every page."""
+    return stream_extract_pages(
+        doc=doc,
+        ocr_engine=ocr_engine,
+        ocr_dpi=ocr_dpi,
+        force_ocr=force_ocr,
+        on_page_ready=None,
+        on_page_progress=on_page_progress,
+        max_workers=max_workers,
+        cancel_check=cancel_check,
+    )
 
 
 # Normalize PDF soft hyphens / Unicode dashes & NBSP 1-to-1 so regexes & offsets stay intact.

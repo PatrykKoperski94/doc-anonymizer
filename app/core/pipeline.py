@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import queue
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +22,7 @@ from app.core.ingestion import (
     extract_single_page,
     is_supported_file,
     open_as_pdf_document,
+    stream_extract_pages,
     summarize_exception,
 )
 from app.core.logo_matcher import LogoMatcher
@@ -216,12 +219,42 @@ class AnonymizerPipeline:
         on_progress: Optional[Callable[[str, int, int], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> DocumentAnalysis:
-        """Ingest, OCR (if scanned, parallelized), and detect all PII + rules + logos + learned RL matches."""
+        """Continuous streaming pipeline: overlaps PDF rasterization, hybrid GPU+CPU OCR, NER, and logo matching."""
         self.configure_from_policy(policy)
         doc = open_as_pdf_document(input_path)
         total_pages = max(1, doc.page_count)
         logo_matches: list[DetectionMatch] = []
+        ner_matches: list[DetectionMatch] = []
         active_logos = [t for t in policy.logo_templates if t.enabled and t.image_b64]
+
+        # Background NER consumer: runs PII + sentence rules + RL on each page IMMEDIATELY as OCR finishes,
+        # eliminating the idle GPU valley between OCR and NER!
+        ner_q: queue.Queue[Optional[PageContent]] = queue.Queue()
+        ner_done_count = 0
+
+        def _ner_consumer() -> None:
+            nonlocal ner_done_count
+            while True:
+                page = ner_q.get()
+                if page is None:
+                    ner_q.task_done()
+                    return
+                try:
+                    if cancel_check is not None and cancel_check():
+                        continue
+                    ner_done_count += 1
+                    if not page.error_message:
+                        try:
+                            ner_matches.extend(self._detect_page_matches(page, policy=policy))
+                        except Exception as exc:
+                            page.error_message = summarize_exception(exc)
+                    if on_progress is not None:
+                        on_progress("detect", ner_done_count, total_pages)
+                finally:
+                    ner_q.task_done()
+
+        ner_thread = threading.Thread(target=_ner_consumer, name="ner-stream-worker", daemon=True)
+        ner_thread.start()
         try:
             if on_progress is not None and (not self.ocr_engine.is_loaded or not self.pii_detector.is_loaded):
                 on_progress("loading_models", 0, total_pages)
@@ -230,13 +263,17 @@ class AnonymizerPipeline:
                 if on_progress is not None:
                     on_progress(stage, done_p, tot_p)
 
-            pages = extract_pages(
+            pages = stream_extract_pages(
                 doc,
                 ocr_engine=self.ocr_engine,
                 ocr_dpi=policy.ocr_dpi,
+                on_page_ready=ner_q.put,
                 on_page_progress=_ocr_cb,
                 cancel_check=cancel_check,
             )
+            # Signal NER consumer that no more pages will arrive, while overlapping logo matching on `doc`!
+            ner_q.put(None)
+
             if active_logos and not (cancel_check is not None and cancel_check()):
                 healthy_pages = [p for p in pages if not p.error_message]
                 if healthy_pages:
@@ -251,25 +288,17 @@ class AnonymizerPipeline:
                     except Exception:
                         # Never fail the entire document if visual logo matching throws on a weird page
                         logo_matches = []
+        except Exception:
+            ner_q.put(None)
+            ner_thread.join(timeout=10.0)
+            raise
         finally:
             doc.close()
 
-        all_matches: list[DetectionMatch] = []
-        n_pages = max(1, len(pages))
-        for idx, page in enumerate(pages, start=1):
-            if cancel_check is not None and cancel_check():
-                break
-            if on_progress is not None:
-                on_progress("detect", idx, n_pages)
-            if page.error_message:
-                continue
-            try:
-                all_matches.extend(self._detect_page_matches(page, policy=policy))
-            except Exception as exc:
-                page.error_message = summarize_exception(exc)
-        all_matches.extend(logo_matches)
-        all_matches.sort(key=lambda m: (m.page_index, m.start_char))
+        ner_thread.join()
 
+        all_matches: list[DetectionMatch] = [*ner_matches, *logo_matches]
+        all_matches.sort(key=lambda m: (m.page_index, m.start_char))
         return DocumentAnalysis(input_path=input_path, pages=pages, matches=all_matches)
 
     def reanalyze_cached_analysis(
