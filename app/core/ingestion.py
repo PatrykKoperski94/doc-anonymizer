@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import queue
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +16,12 @@ from PIL import Image, ImageSequence
 from app.core.models import BoundingBox, PageContent, WordSpan
 from app.core.ocr_engine import OcrEngine
 from app.core.sentence_splitter import split_sentences
+
+# Global re-entrant lock protecting ALL PyMuPDF (libmupdf C library) calls across threads.
+# MuPDF maintains shared global glyph/font/image C stores that are NOT thread-safe even across
+# distinct fitz.Document handles; guarding these ~2-15ms C calls eliminates 0xC0000005 segfaults
+# while OCR (250-1000ms) and OpenCV continue running fully in parallel outside this lock!
+PYMUPDF_LOCK = threading.RLock()
 
 SUPPORTED_PDF_EXTENSIONS = {".pdf"}
 SUPPORTED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
@@ -37,40 +44,42 @@ def open_as_pdf_document(input_path: Path) -> fitz.Document:
         raise DocumentNeedsReviewError(f"File is empty (0 bytes): {input_path.name}")
     suffix = input_path.suffix.lower()
     if suffix in SUPPORTED_PDF_EXTENSIONS:
-        try:
-            doc = fitz.open(str(input_path))
-        except Exception as exc:
-            raise DocumentNeedsReviewError(f"Failed to open PDF: {exc}") from exc
-        if doc.is_encrypted:
-            doc.close()
-            raise DocumentNeedsReviewError("PDF is password-protected / encrypted.")
-        if doc.page_count == 0:
-            doc.close()
-            raise DocumentNeedsReviewError("PDF contains 0 pages.")
-        return doc
+        with PYMUPDF_LOCK:
+            try:
+                doc = fitz.open(str(input_path))
+            except Exception as exc:
+                raise DocumentNeedsReviewError(f"Failed to open PDF: {exc}") from exc
+            if doc.is_encrypted:
+                doc.close()
+                raise DocumentNeedsReviewError("PDF is password-protected / encrypted.")
+            if doc.page_count == 0:
+                doc.close()
+                raise DocumentNeedsReviewError("PDF contains 0 pages.")
+            return doc
 
     if suffix in SUPPORTED_IMAGE_EXTENSIONS:
         try:
-            doc = fitz.open()
-            with Image.open(input_path) as img:
-                for frame in ImageSequence.Iterator(img):
-                    rgb = frame.convert("RGB")
-                    dpi_info = frame.info.get("dpi", (150, 150))
-                    dpi_x = float(dpi_info[0]) if dpi_info and dpi_info[0] >= 50 else 150.0
-                    dpi_y = float(dpi_info[1]) if dpi_info and dpi_info[1] >= 50 else 150.0
-                    width_pts = rgb.width * 72.0 / dpi_x
-                    height_pts = rgb.height * 72.0 / dpi_y
+            with PYMUPDF_LOCK:
+                doc = fitz.open()
+                with Image.open(input_path) as img:
+                    for frame in ImageSequence.Iterator(img):
+                        rgb = frame.convert("RGB")
+                        dpi_info = frame.info.get("dpi", (150, 150))
+                        dpi_x = float(dpi_info[0]) if dpi_info and dpi_info[0] >= 50 else 150.0
+                        dpi_y = float(dpi_info[1]) if dpi_info and dpi_info[1] >= 50 else 150.0
+                        width_pts = rgb.width * 72.0 / dpi_x
+                        height_pts = rgb.height * 72.0 / dpi_y
 
-                    import io
+                        import io
 
-                    buf = io.BytesIO()
-                    rgb.save(buf, format="PNG")
-                    page = doc.new_page(width=width_pts, height=height_pts)
-                    page.insert_image(fitz.Rect(0, 0, width_pts, height_pts), stream=buf.getvalue())
-            if doc.page_count == 0:
-                doc.close()
-                raise DocumentNeedsReviewError("Image file contains no readable frames.")
-            return doc
+                        buf = io.BytesIO()
+                        rgb.save(buf, format="PNG")
+                        page = doc.new_page(width=width_pts, height=height_pts)
+                        page.insert_image(fitz.Rect(0, 0, width_pts, height_pts), stream=buf.getvalue())
+                if doc.page_count == 0:
+                    doc.close()
+                    raise DocumentNeedsReviewError("Image file contains no readable frames.")
+                return doc
         except DocumentNeedsReviewError:
             raise
         except Exception as exc:
@@ -102,15 +111,16 @@ def _render_page_rgb_safe(
     max_side_px: int = 3600,
 ) -> np.ndarray:
     """Render a PDF page to an owned RGB uint8 numpy array, capping extreme dimensions to prevent OOM."""
-    rect = page.rect
-    w_pts = max(1.0, float(rect.width))
-    h_pts = max(1.0, float(rect.height))
-    eff_dpi = float(max(72, dpi))
-    est_max_px = max(w_pts, h_pts) * (eff_dpi / 72.0)
-    if est_max_px > max_side_px:
-        eff_dpi = max(72.0, float(max_side_px) * 72.0 / max(w_pts, h_pts))
-    pix = page.get_pixmap(dpi=int(round(eff_dpi)), alpha=False)
-    return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
+    with PYMUPDF_LOCK:
+        rect = page.rect
+        w_pts = max(1.0, float(rect.width))
+        h_pts = max(1.0, float(rect.height))
+        eff_dpi = float(max(72, dpi))
+        est_max_px = max(w_pts, h_pts) * (eff_dpi / 72.0)
+        if est_max_px > max_side_px:
+            eff_dpi = max(72.0, float(max_side_px) * 72.0 / max(w_pts, h_pts))
+        pix = page.get_pixmap(dpi=int(round(eff_dpi)), alpha=False)
+        return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
 
 
 def _recognize_with_safe_fallback(
@@ -172,39 +182,51 @@ def extract_single_page(
     """Extract normalized PageContent for a single page, optionally applying extra_rotation (0/90/180/270)."""
     width_pts, height_pts = 595.0, 842.0
     norm_rot = int(extra_rotation) % 360
-    page = None
-    orig_rot = 0
     try:
-        page = doc[page_idx]
-        orig_rot = int(page.rotation)
-        if norm_rot:
-            page.set_rotation((orig_rot + norm_rot) % 360)
-        rect = page.rect
-        width_pts, height_pts = float(rect.width), float(rect.height)
+        digital_result: Optional[PageContent] = None
+        rgb_arr: Optional[np.ndarray] = None
+        with PYMUPDF_LOCK:
+            page = doc[page_idx]
+            orig_rot = int(page.rotation)
+            if norm_rot:
+                page.set_rotation((orig_rot + norm_rot) % 360)
+            try:
+                rect = page.rect
+                width_pts, height_pts = float(rect.width), float(rect.height)
 
-        digital_words = [] if force_ocr else page.get_text("words", sort=True)
-        # Treat as digital if we extracted enough non-empty words (and no replacement-char garbage).
-        joined_preview = "".join(w[4] for w in digital_words)
-        has_garbled_glyphs = joined_preview.count("\ufffd") > max(3, len(joined_preview) * 0.05)
+                digital_words = [] if force_ocr else page.get_text("words", sort=True)
+                joined_preview = "".join(w[4] for w in digital_words)
+                has_garbled_glyphs = joined_preview.count("\ufffd") > max(3, len(joined_preview) * 0.05)
 
-        if not force_ocr and len(joined_preview.strip()) >= 15 and not has_garbled_glyphs:
-            text, words = _build_digital_page_text(digital_words)
-            sentences = split_sentences(text, page_index=page_idx, words=words)
-            return PageContent(
-                page_index=page_idx,
-                width=width_pts,
-                height=height_pts,
-                text=text,
-                is_scanned=False,
-                ocr_confidence=1.0,
-                rotation=norm_rot,
-                error_message=None,
-                words=words,
-                sentences=sentences,
-            )
+                if not force_ocr and len(joined_preview.strip()) >= 15 and not has_garbled_glyphs:
+                    text, words = _build_digital_page_text(digital_words)
+                    sentences = split_sentences(text, page_index=page_idx, words=words)
+                    digital_result = PageContent(
+                        page_index=page_idx,
+                        width=width_pts,
+                        height=height_pts,
+                        text=text,
+                        is_scanned=False,
+                        ocr_confidence=1.0,
+                        rotation=norm_rot,
+                        error_message=None,
+                        words=words,
+                        sentences=sentences,
+                    )
+                else:
+                    rgb_arr = _render_page_rgb_safe(page, dpi=ocr_dpi)
+            finally:
+                if norm_rot:
+                    try:
+                        page.set_rotation(orig_rot)
+                    except Exception:
+                        pass
 
-        # Render page safely to RGB array and run offline RapidOCR (with automatic safe CPU fallback).
-        rgb_arr = _render_page_rgb_safe(page, dpi=ocr_dpi)
+        if digital_result is not None:
+            return digital_result
+
+        assert rgb_arr is not None
+        # OCR runs completely OUTSIDE PYMUPDF_LOCK so other threads can still read/render PDFs!
         text, words, mean_conf = _recognize_with_safe_fallback(
             ocr_engine,
             rgb_arr,
@@ -240,12 +262,6 @@ def extract_single_page(
             words=[],
             sentences=[],
         )
-    finally:
-        if page is not None and norm_rot:
-            try:
-                page.set_rotation(orig_rot)
-            except Exception:
-                pass
 
 
 def stream_extract_pages(
@@ -267,7 +283,8 @@ def stream_extract_pages(
     - Immediately calls `on_page_ready(page)` as each page completes so downstream PII/NER can
       overlap in parallel with ongoing OCR!
     """
-    total = doc.page_count
+    with PYMUPDF_LOCK:
+        total = doc.page_count
     if total == 0:
         return []
 
@@ -357,8 +374,11 @@ def stream_extract_pages(
                     sentences=[],
                 )
             finally:
+                del img_arr
                 work_q.task_done()
             _emit_ready(page_obj, "ocr")
+            if (p_idx + 1) % 25 == 0:
+                gc.collect()
 
     n_threads = min(workers, total)
     with ThreadPoolExecutor(max_workers=n_threads) as pool:
@@ -369,19 +389,21 @@ def stream_extract_pages(
                     break
                 width_pts, height_pts = 595.0, 842.0
                 try:
-                    page = doc[page_idx]
-                    rect = page.rect
-                    width_pts, height_pts = float(rect.width), float(rect.height)
+                    digital_page: Optional[PageContent] = None
+                    rgb_arr: Optional[np.ndarray] = None
+                    with PYMUPDF_LOCK:
+                        page = doc[page_idx]
+                        rect = page.rect
+                        width_pts, height_pts = float(rect.width), float(rect.height)
 
-                    digital_words = [] if force_ocr else page.get_text("words", sort=True)
-                    joined_preview = "".join(w[4] for w in digital_words)
-                    has_garbled_glyphs = joined_preview.count("\ufffd") > max(3, len(joined_preview) * 0.05)
+                        digital_words = [] if force_ocr else page.get_text("words", sort=True)
+                        joined_preview = "".join(w[4] for w in digital_words)
+                        has_garbled_glyphs = joined_preview.count("\ufffd") > max(3, len(joined_preview) * 0.05)
 
-                    if not force_ocr and len(joined_preview.strip()) >= 15 and not has_garbled_glyphs:
-                        text, words = _build_digital_page_text(digital_words)
-                        sentences = split_sentences(text, page_index=page_idx, words=words)
-                        _emit_ready(
-                            PageContent(
+                        if not force_ocr and len(joined_preview.strip()) >= 15 and not has_garbled_glyphs:
+                            text, words = _build_digital_page_text(digital_words)
+                            sentences = split_sentences(text, page_index=page_idx, words=words)
+                            digital_page = PageContent(
                                 page_index=page_idx,
                                 width=width_pts,
                                 height=height_pts,
@@ -392,11 +414,14 @@ def stream_extract_pages(
                                 error_message=None,
                                 words=words,
                                 sentences=sentences,
-                            ),
-                            "extract",
-                        )
+                            )
+                        else:
+                            rgb_arr = _render_page_rgb_safe(page, dpi=ocr_dpi)
+
+                    if digital_page is not None:
+                        _emit_ready(digital_page, "extract")
                     else:
-                        rgb_arr = _render_page_rgb_safe(page, dpi=ocr_dpi)
+                        assert rgb_arr is not None
                         # Mark the final page of a multi-page doc as tail so GPU grabs it first
                         is_tail = (page_idx >= total - 1) and (total >= 3)
                         work_q.put((page_idx, width_pts, height_pts, rgb_arr, is_tail))

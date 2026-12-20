@@ -17,6 +17,7 @@ import numpy as np
 from app.core.exporter_text import anonymize_text_with_tokens, export_anonymized_markdown
 from app.core.feedback_store import FeedbackLearner
 from app.core.ingestion import (
+    PYMUPDF_LOCK,
     DocumentNeedsReviewError,
     extract_pages,
     extract_single_page,
@@ -293,7 +294,8 @@ class AnonymizerPipeline:
             ner_thread.join(timeout=10.0)
             raise
         finally:
-            doc.close()
+            with PYMUPDF_LOCK:
+                doc.close()
 
         ner_thread.join()
 
@@ -516,22 +518,23 @@ class AnonymizerPipeline:
                         if on_progress is not None:
                             on_progress(completed, total_steps, p_idx, "ocr")
                     else:
-                        pdf_page = doc[p_idx]
-                        orig_rot = int(pdf_page.rotation)
-                        if new_rot:
-                            pdf_page.set_rotation((orig_rot + new_rot) % 360)
-                        try:
-                            rect = pdf_page.rect
-                            w_pts, h_pts = float(rect.width), float(rect.height)
-                            pix = pdf_page.get_pixmap(dpi=policy.ocr_dpi, alpha=False)
-                            rgb_arr = (
-                                np.frombuffer(pix.samples, dtype=np.uint8)
-                                .reshape(pix.height, pix.width, 3)
-                                .copy()
-                            )
-                        finally:
+                        with PYMUPDF_LOCK:
+                            pdf_page = doc[p_idx]
+                            orig_rot = int(pdf_page.rotation)
                             if new_rot:
-                                pdf_page.set_rotation(orig_rot)
+                                pdf_page.set_rotation((orig_rot + new_rot) % 360)
+                            try:
+                                rect = pdf_page.rect
+                                w_pts, h_pts = float(rect.width), float(rect.height)
+                                pix = pdf_page.get_pixmap(dpi=policy.ocr_dpi, alpha=False)
+                                rgb_arr = (
+                                    np.frombuffer(pix.samples, dtype=np.uint8)
+                                    .reshape(pix.height, pix.width, 3)
+                                    .copy()
+                                )
+                            finally:
+                                if new_rot:
+                                    pdf_page.set_rotation(orig_rot)
                         pending_ocr.append((p_idx, new_rot, w_pts, h_pts, rgb_arr))
                         if len(pending_ocr) >= chunk_size:
                             _flush_rotated_ocr()
@@ -557,7 +560,8 @@ class AnonymizerPipeline:
                         )
                     )
         finally:
-            doc.close()
+            with PYMUPDF_LOCK:
+                doc.close()
 
         for p_idx, upage in updated_pages.items():
             analysis.pages[p_idx] = upage
@@ -656,7 +660,8 @@ class AnonymizerPipeline:
                 if on_progress is not None:
                     on_progress(completed, total_steps, p_idx, "done")
         finally:
-            doc.close()
+            with PYMUPDF_LOCK:
+                doc.close()
 
         # Preserve manual user boxes on retried pages + all matches on untouched pages
         kept = [m for m in analysis.matches if (m.page_index not in target_set) or m.manual]
@@ -796,7 +801,8 @@ class AnonymizerPipeline:
             result.error_message = summarize_exception(exc)
             return result
         finally:
-            doc.close()
+            with PYMUPDF_LOCK:
+                doc.close()
 
     def process_file(
         self,

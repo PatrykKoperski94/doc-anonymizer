@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Optional
 
 from app.core.exporter_text import anonymize_text_with_tokens, build_anonymized_markdown
-from app.core.ingestion import SUPPORTED_IMAGE_EXTENSIONS, open_as_pdf_document
+from app.core.ingestion import PYMUPDF_LOCK, SUPPORTED_IMAGE_EXTENSIONS, open_as_pdf_document
 from app.core.models import DetectionMatch, FileProcessResult, PageContent, PolicyConfig
 from app.core.redactor_pdf import redact_document_to_pdf
 
@@ -228,7 +228,8 @@ def export_session_to_zip(
             res.output_pdf_path = str(pdf_out)
             doc_files.pdf_rel = f"pdfs/{pdf_out.name}"
         finally:
-            src_doc.close()
+            with PYMUPDF_LOCK:
+                src_doc.close()
 
         # 2. Post-OCR Redacted & Anonymized Markdown (for LLMs)
         if include_markdown:

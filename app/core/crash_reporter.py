@@ -27,6 +27,67 @@ _LOCK = threading.Lock()
 _BREADCRUMBS: collections.deque[str] = collections.deque(maxlen=_MAX_BREADCRUMBS)
 _NATIVE_FAULT_FP = None  # Kept at module scope so faulthandler's file descriptor stays open forever.
 _INSTALLED = False
+_GPU_INFLIGHT_COUNT = 0
+
+
+def _gpu_sentinel_path() -> Path:
+    return get_user_data_dir() / "gpu_ocr_inflight.sentinel"
+
+
+def mark_gpu_ocr_enter() -> None:
+    """Write a tiny sentinel file while native DirectML GPU code is executing (cleared on clean return)."""
+    global _GPU_INFLIGHT_COUNT
+    with _LOCK:
+        _GPU_INFLIGHT_COUNT += 1
+        if _GPU_INFLIGHT_COUNT == 1:
+            try:
+                _gpu_sentinel_path().write_text(
+                    f"pid={os.getpid()} ts={datetime.now().isoformat(timespec='seconds')}\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
+
+def mark_gpu_ocr_exit() -> None:
+    """Clear the DirectML in-flight sentinel after clean return from native GPU code."""
+    global _GPU_INFLIGHT_COUNT
+    with _LOCK:
+        _GPU_INFLIGHT_COUNT = max(0, _GPU_INFLIGHT_COUNT - 1)
+        if _GPU_INFLIGHT_COUNT == 0:
+            try:
+                p = _gpu_sentinel_path()
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+
+
+def consume_previous_gpu_crash_sentinel() -> bool:
+    """Return True if a previous run died natively inside DirectML GPU OCR, and clear the sentinel."""
+    try:
+        p = _gpu_sentinel_path()
+        if not p.exists():
+            return False
+        info = ""
+        try:
+            info = p.read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+        try:
+            p.unlink()
+        except OSError:
+            pass
+        write_crash_report(
+            source="gpu_crash_sentinel",
+            extra_message=(
+                f"Detected unclean native exit during DirectML GPU OCR ({info}). "
+                "Automatically switched policy to rock-solid CPU mode to prevent repeat crashes."
+            ),
+        )
+        return True
+    except Exception:
+        return False
 
 
 def get_crashes_dir() -> Path:

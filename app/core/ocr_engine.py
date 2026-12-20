@@ -13,10 +13,73 @@ from typing import Optional
 import numpy as np
 from PIL import Image
 
+from app.core.crash_reporter import (
+    mark_gpu_ocr_enter,
+    mark_gpu_ocr_exit,
+    record_breadcrumb,
+)
 from app.core.models import BoundingBox, WordSpan
 from app.core.paths import enforce_offline_env, get_models_dir
 
 _DML_AVAILABLE_CACHE: Optional[bool] = None
+_RUNTIME_PATCHED = False
+_CREATE_LOCK = threading.Lock()
+_DML_INFER_LOCK = threading.Lock()
+
+
+def _harden_native_ocr_runtime() -> None:
+    """Apply mandatory Windows DirectML & OpenCV thread-safety fixes once per process.
+
+    1. Cap OpenCV's internal thread pool (`cv2.setNumThreads(2)`) so parallel OCR workers
+       never explode into 64-128 OS threads fighting over locks.
+    2. Patch `rapidocr_onnxruntime.utils.infer_engine.OrtInferSession` so DirectML sessions
+       ALWAYS set `enable_mem_pattern = False` and `execution_mode = ORT_SEQUENTIAL` (required
+       by Microsoft's ONNX Runtime DirectML backend to prevent GPU buffer corruption on
+       variable-size OCR inputs!) and pass valid `{"device_id": 0}` DirectML provider options.
+    """
+    global _RUNTIME_PATCHED
+    if _RUNTIME_PATCHED:
+        return
+    with _CREATE_LOCK:
+        if _RUNTIME_PATCHED:
+            return
+        try:
+            import cv2
+
+            cv2.setNumThreads(2)
+        except Exception:
+            pass
+        try:
+            from onnxruntime import ExecutionMode
+            from rapidocr_onnxruntime.utils.infer_engine import EP, OrtInferSession
+
+            _orig_init_opts = OrtInferSession._init_sess_opts
+
+            @staticmethod
+            def _hardened_init_sess_opts(config):
+                sess_opt = _orig_init_opts(config)
+                if config.get("use_dml"):
+                    sess_opt.enable_mem_pattern = False
+                    sess_opt.execution_mode = ExecutionMode.ORT_SEQUENTIAL
+                return sess_opt
+
+            _orig_get_ep_list = OrtInferSession._get_ep_list
+
+            def _hardened_get_ep_list(self):
+                ep_list = _orig_get_ep_list(self)
+                fixed = []
+                for name, opts in ep_list:
+                    if name == EP.DIRECTML_EP.value:
+                        fixed.append((name, {"device_id": 0}))
+                    else:
+                        fixed.append((name, opts))
+                return fixed
+
+            OrtInferSession._init_sess_opts = _hardened_init_sess_opts
+            OrtInferSession._get_ep_list = _hardened_get_ep_list
+        except Exception:
+            pass
+        _RUNTIME_PATCHED = True
 
 
 def has_directml_support() -> bool:
@@ -137,6 +200,7 @@ class OcrEngine:
             self._gpu_slot_created = False
 
     def _create_instance(self, use_dml: bool):
+        _harden_native_ocr_runtime()
         from rapidocr_onnxruntime import RapidOCR
 
         kwargs: dict[str, object] = {
@@ -160,7 +224,15 @@ class OcrEngine:
             kwargs["rec_model_path"] = str(latin_rec_path)
             kwargs["rec_keys_path"] = str(latin_dict_path)
 
-        return RapidOCR(**kwargs)
+        # Serialize RapidOCR ONNX/DirectML session creation so two threads never race inside DX12 init.
+        with _CREATE_LOCK:
+            if use_dml:
+                mark_gpu_ocr_enter()
+                try:
+                    return RapidOCR(**kwargs)
+                finally:
+                    mark_gpu_ocr_exit()
+            return RapidOCR(**kwargs)
 
     def _acquire_slot(self, prefer_gpu_only: bool = False) -> tuple[_OcrSlot, int]:
         with self._pool_lock:
@@ -271,13 +343,27 @@ class OcrEngine:
         """Run OCR on a rasterized page and return (full_text, word_spans_in_pdf_pts, mean_conf)."""
         if isinstance(image, Image.Image):
             rgb = image.convert("RGB")
-            img_arr = np.array(rgb)
+            img_arr = np.ascontiguousarray(np.array(rgb), dtype=np.uint8)
         else:
-            img_arr = image
+            img_arr = np.ascontiguousarray(image, dtype=np.uint8)
+            if img_arr.ndim == 2:
+                img_arr = np.stack([img_arr, img_arr, img_arr], axis=-1)
+            elif img_arr.ndim == 3 and img_arr.shape[2] == 4:
+                img_arr = np.ascontiguousarray(img_arr[:, :, :3], dtype=np.uint8)
 
         img_h, img_w = img_arr.shape[:2]
-        if img_h < 4 or img_w < 4:
+        if img_h < 8 or img_w < 8:
             return "", [], 1.0
+        # Guard extreme dimensions to prevent OpenCV/DirectML allocation overflows
+        if max(img_h, img_w) > 4096:
+            scale = 4096.0 / float(max(img_h, img_w))
+            pil_capped = Image.fromarray(img_arr).resize(
+                (max(16, int(round(img_w * scale))), max(16, int(round(img_h * scale)))),
+                Image.Resampling.LANCZOS,
+            )
+            img_arr = np.ascontiguousarray(np.array(pil_capped), dtype=np.uint8)
+            img_h, img_w = img_arr.shape[:2]
+
         scale_x = page_width_pts / float(img_w) if img_w > 0 else 1.0
         scale_y = page_height_pts / float(img_h) if img_h > 0 else 1.0
 
@@ -288,11 +374,20 @@ class OcrEngine:
             slot, gen = self._acquire_slot(prefer_gpu_only=prefer_gpu_only)
             try:
                 try:
-                    result, _ = slot.engine(img_arr)
-                except Exception:
+                    if slot.is_gpu:
+                        with _DML_INFER_LOCK:
+                            mark_gpu_ocr_enter()
+                            try:
+                                result, _ = slot.engine(img_arr)
+                            finally:
+                                mark_gpu_ocr_exit()
+                    else:
+                        result, _ = slot.engine(img_arr)
+                except Exception as exc:
                     if not slot.is_gpu:
                         raise
                     # DirectML driver issue at runtime: retire GPU slot & transparently retry on CPU!
+                    record_breadcrumb("dml_runtime_fallback_to_cpu", err=type(exc).__name__)
                     with self._pool_lock:
                         self._dml_failed = True
                         self._gpu_slot_created = False

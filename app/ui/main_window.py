@@ -52,7 +52,11 @@ from app.core.analytics_store import (
     estimate_manual_seconds,
     hash_doc_id,
 )
-from app.core.crash_reporter import log_handled_exception, record_breadcrumb
+from app.core.crash_reporter import (
+    consume_previous_gpu_crash_sentinel,
+    log_handled_exception,
+    record_breadcrumb,
+)
 from app.core.exporter_bundle import export_session_to_zip
 from app.core.i18n import tr
 from app.core.logo_matcher import file_to_logo_template, pil_image_to_logo_template
@@ -371,7 +375,9 @@ class SessionScanWorker(QThread):
             self.file_finished.emit(self.session_id, idx, res, analysis, dur)
 
         ocr_workers = max(1, int(getattr(self._pipeline.ocr_engine, "max_workers", 2)))
-        file_workers = min(3, ocr_workers, total_work)
+        # Keep file-level concurrency bounded to 2 (multi-page PDFs already saturate all ocr_workers
+        # via stream_extract_pages), keeping peak RAM & native thread contention strictly low.
+        file_workers = min(2, ocr_workers, total_work)
 
         if file_workers <= 1:
             for idx in work_indices:
@@ -421,6 +427,11 @@ class MainWindow(QMainWindow):
 
         self._pipeline = pipeline or AnonymizerPipeline()
         self._global_policy = load_policy()
+        # Native GPU crash-sentinel watchdog: if the previous run died natively inside DirectML GPU OCR,
+        # automatically switch permanently to rock-solid CPU mode so the user never hits a crash loop.
+        if consume_previous_gpu_crash_sentinel() and self._global_policy.use_gpu_acceleration:
+            self._global_policy.use_gpu_acceleration = False
+            save_policy(self._global_policy)
         self._pipeline.configure_from_policy(self._global_policy)
         self._session_store = session_store or SessionStore()
         self._analytics = analytics_store or AnalyticsStore()

@@ -260,4 +260,51 @@ def test_long_filename_does_not_resize_window_and_crash_logger_writes_report(tmp
     assert "DOC ANONYMIZER CRASH REPORT" in content
 
 
+def test_gpu_crash_sentinel_auto_disables_gpu_on_next_launch(tmp_path, monkeypatch) -> None:
+    """If a previous run died natively inside DirectML GPU OCR, next launch must auto-switch to CPU."""
+    monkeypatch.setenv("AUTO_ANONYMIZER_DATA_DIR", str(tmp_path / "user_data"))
+    from app.core.crash_reporter import get_crashes_dir, mark_gpu_ocr_enter
+    from app.core.policy_store import load_policy, save_policy
+
+    # Persist policy with GPU enabled, then simulate a hard native crash leaving sentinel behind
+    pol = PolicyConfig(use_gpu_acceleration=True)
+    save_policy(pol)
+    mark_gpu_ocr_enter()
+    # Reset in-memory refcount to simulate fresh process start
+    import app.core.crash_reporter as cr
+
+    cr._GPU_INFLIGHT_COUNT = 0
+
+    app = QApplication.instance() or QApplication([])
+    store = SessionStore(sessions_dir=tmp_path / "sessions")
+    win = MainWindow(session_store=store)
+    try:
+        assert not win._global_policy.use_gpu_acceleration
+        assert not load_policy().use_gpu_acceleration
+        assert list(get_crashes_dir().glob("crash_*.log"))
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_concurrent_multifile_multipage_scanned_ocr_stress(tmp_path) -> None:
+    """Stress-test concurrent PyMuPDF + DirectML/CPU OCR + OpenCV + NER across multiple scanned PDFs."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    pdfs = [_make_multipage_scanned_pdf(tmp_path / f"stress_{i}.pdf", page_count=4) for i in range(3)]
+    pipeline = AnonymizerPipeline(feedback_store_path=tmp_path / "rl.json")
+    policy = PolicyConfig(processing_workers=4, use_gpu_acceleration=True, ocr_dpi=150)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda p: pipeline.analyze_for_review(p, policy), pdfs))
+
+    for res, analysis in results:
+        assert analysis is not None
+        assert res.status in ("ready_for_review", "needs_review")
+        assert len(analysis.pages) == 4
+        assert all(p.error_message is None for p in analysis.pages)
+        assert len(analysis.matches) >= 4
+
+
+
 

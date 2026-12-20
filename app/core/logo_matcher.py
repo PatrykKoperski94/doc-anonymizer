@@ -15,6 +15,7 @@ import numpy as np
 import pymupdf as fitz
 from PIL import Image
 
+from app.core.ingestion import PYMUPDF_LOCK
 from app.core.models import (
     ActionType,
     BoundingBox,
@@ -71,21 +72,22 @@ def crop_pdf_box_to_logo_template(
     threshold: float = 0.78,
 ) -> LogoTemplate:
     """Render a PDF page region at MATCH_DPI and turn it directly into a LogoTemplate."""
-    page = doc[page_index]
-    norm_rot = int(extra_rotation) % 360
-    orig_rot = int(page.rotation)
-    if norm_rot:
-        page.set_rotation((orig_rot + norm_rot) % 360)
-    try:
-        clip = fitz.Rect(pdf_box.x0, pdf_box.y0, pdf_box.x1, pdf_box.y1) & page.rect
-        if clip.is_empty or clip.width < 2 or clip.height < 2:
-            clip = page.rect
-        pix = page.get_pixmap(dpi=MATCH_DPI, clip=clip, alpha=False)
-        pil_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-        return pil_image_to_logo_template(pil_img, name=name, threshold=threshold)
-    finally:
+    with PYMUPDF_LOCK:
+        page = doc[page_index]
+        norm_rot = int(extra_rotation) % 360
+        orig_rot = int(page.rotation)
         if norm_rot:
-            page.set_rotation(orig_rot)
+            page.set_rotation((orig_rot + norm_rot) % 360)
+        try:
+            clip = fitz.Rect(pdf_box.x0, pdf_box.y0, pdf_box.x1, pdf_box.y1) & page.rect
+            if clip.is_empty or clip.width < 2 or clip.height < 2:
+                clip = page.rect
+            pix = page.get_pixmap(dpi=MATCH_DPI, clip=clip, alpha=False)
+            pil_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        finally:
+            if norm_rot:
+                page.set_rotation(orig_rot)
+    return pil_image_to_logo_template(pil_img, name=name, threshold=threshold)
 
 
 def decode_logo_template_bgr(tmpl: LogoTemplate) -> Optional[np.ndarray]:
@@ -316,17 +318,18 @@ class LogoMatcher:
         return matches
 
     def _render_page_rgb(self, doc: fitz.Document, page_info: PageContent) -> np.ndarray:
-        pdf_page = doc[page_info.page_index]
-        extra_rot = int(getattr(page_info, "rotation", 0)) % 360
-        orig_rot = int(pdf_page.rotation)
-        if extra_rot:
-            pdf_page.set_rotation((orig_rot + extra_rot) % 360)
-        try:
-            pix = pdf_page.get_pixmap(dpi=self.dpi, alpha=False)
-        finally:
+        with PYMUPDF_LOCK:
+            pdf_page = doc[page_info.page_index]
+            extra_rot = int(getattr(page_info, "rotation", 0)) % 360
+            orig_rot = int(pdf_page.rotation)
             if extra_rot:
-                pdf_page.set_rotation(orig_rot)
-        return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
+                pdf_page.set_rotation((orig_rot + extra_rot) % 360)
+            try:
+                pix = pdf_page.get_pixmap(dpi=self.dpi, alpha=False)
+            finally:
+                if extra_rot:
+                    pdf_page.set_rotation(orig_rot)
+            return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
 
     def find_matches_on_page(
         self,

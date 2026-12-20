@@ -62,7 +62,7 @@ from app.core.analytics_store import (
 from app.core.exporter_bundle import export_session_to_zip
 from app.core.feedback_store import InferredPattern, infer_generalized_pattern
 from app.core.i18n import tr
-from app.core.ingestion import open_as_pdf_document
+from app.core.ingestion import PYMUPDF_LOCK, open_as_pdf_document
 from app.core.logo_matcher import crop_pdf_box_to_logo_template
 from app.core.models import (
     ActionType,
@@ -1740,12 +1740,13 @@ class ReviewStudioDialog(QDialog):
     def _sync_open_doc_rotations(self) -> None:
         if self._open_doc is None:
             return
-        for page_info in self._current_analysis.pages:
-            idx = page_info.page_index
-            if 0 <= idx < self._open_doc.page_count:
-                base_rot = self._base_page_rotations.get(idx, 0)
-                extra_rot = int(getattr(page_info, "rotation", 0)) % 360
-                self._open_doc[idx].set_rotation((base_rot + extra_rot) % 360)
+        with PYMUPDF_LOCK:
+            for page_info in self._current_analysis.pages:
+                idx = page_info.page_index
+                if 0 <= idx < self._open_doc.page_count:
+                    base_rot = self._base_page_rotations.get(idx, 0)
+                    extra_rot = int(getattr(page_info, "rotation", 0)) % 360
+                    self._open_doc[idx].set_rotation((base_rot + extra_rot) % 360)
 
     def _get_or_open_doc(self, row_idx: int, input_path: Path) -> fitz.Document:
         doc = self._doc_cache.get(row_idx)
@@ -1760,13 +1761,15 @@ class ReviewStudioDialog(QDialog):
             old_doc = self._doc_cache.pop(oldest_row)
             self._base_rotations_by_row.pop(oldest_row, None)
             try:
-                old_doc.close()
+                with PYMUPDF_LOCK:
+                    old_doc.close()
             except Exception:
                 pass
 
-        doc = open_as_pdf_document(input_path)
-        self._doc_cache[row_idx] = doc
-        self._base_rotations_by_row[row_idx] = {i: int(doc[i].rotation) for i in range(doc.page_count)}
+        with PYMUPDF_LOCK:
+            doc = open_as_pdf_document(input_path)
+            self._doc_cache[row_idx] = doc
+            self._base_rotations_by_row[row_idx] = {i: int(doc[i].rotation) for i in range(doc.page_count)}
         return doc
 
     def _load_current_file(self, propagate_rl: bool = True) -> None:
@@ -1882,10 +1885,11 @@ class ReviewStudioDialog(QDialog):
         pm = self._pixmap_cache.get(cache_key)
         if pm is None:
             try:
-                pdf_page = self._open_doc[self._current_page]
-                pix = pdf_page.get_pixmap(dpi=self._zoom_dpi, alpha=False)
-                qimg = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
-                pm = QPixmap.fromImage(qimg.copy())
+                with PYMUPDF_LOCK:
+                    pdf_page = self._open_doc[self._current_page]
+                    pix = pdf_page.get_pixmap(dpi=self._zoom_dpi, alpha=False)
+                    qimg = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
+                    pm = QPixmap.fromImage(qimg.copy())
             except Exception:
                 # Fallback placeholder if a corrupted PDF page cannot be rasterized
                 pm = QPixmap(600, 800)
