@@ -57,6 +57,15 @@ from app.core.crash_reporter import (
     log_handled_exception,
     record_breadcrumb,
 )
+from app.core.encrypted_pack import (
+    InvalidPackPasswordError,
+    decrypt_pack,
+    get_bundled_pack_path,
+    has_pending_bundled_pack,
+    inspect_pack_header,
+    mark_pack_unlocked,
+    merge_pack_into_policy,
+)
 from app.core.exporter_bundle import export_session_to_zip
 from app.core.i18n import localize_review_reason, localize_rule_name, tr
 from app.core.logo_matcher import file_to_logo_template, pil_image_to_logo_template
@@ -641,6 +650,8 @@ class MainWindow(QMainWindow):
         self._welcome_page.new_session_requested.connect(self._create_new_session_prompt)
         self._welcome_page.browse_sessions_requested.connect(self._show_session_browser)
         self._welcome_page.open_session_requested.connect(self._open_session_by_id)
+        self._welcome_page.unlock_bundled_pack_requested.connect(self._unlock_bundled_rule_pack)
+        self._welcome_page.set_bundled_pack_available(has_pending_bundled_pack())
         self._main_stack.addWidget(self._welcome_page)
 
         self._browser_page = SessionBrowserPage()
@@ -1476,6 +1487,56 @@ class MainWindow(QMainWindow):
         self._global_policy = policy
         self._pipeline.configure_from_policy(policy)
         save_policy(policy)
+        self._welcome_page.set_bundled_pack_available(has_pending_bundled_pack())
+
+    def _unlock_bundled_rule_pack(self) -> None:
+        pack_path = get_bundled_pack_path()
+        if pack_path is None:
+            self._welcome_page.set_bundled_pack_available(False)
+            return
+        try:
+            raw = pack_path.read_bytes()
+            hdr = inspect_pack_header(raw)
+        except Exception as exc:
+            QMessageBox.critical(self, tr("Import Failed"), tr("Invalid rules file:\n{exc}", exc=exc))
+            return
+
+        pack_name = str(hdr.get("pack_name") or pack_path.name)
+        pwd, ok = QInputDialog.getText(
+            self,
+            tr("Unlock Rule Pack"),
+            tr("Enter the passphrase to unlock \"{name}\":", name=pack_name),
+            echo=QLineEdit.EchoMode.Password,
+        )
+        if not ok or not pwd:
+            return
+        try:
+            payload = decrypt_pack(raw, pwd)
+        except InvalidPackPasswordError:
+            QMessageBox.warning(
+                self,
+                tr("Incorrect Password"),
+                tr("The passphrase is incorrect or the pack file is damaged."),
+            )
+            return
+        except Exception as exc:
+            QMessageBox.critical(self, tr("Import Failed"), tr("Invalid rules file:\n{exc}", exc=exc))
+            return
+
+        r_cnt, l_cnt = merge_pack_into_policy(self._global_policy, payload)
+        mark_pack_unlocked(pack_path)
+        save_policy(self._global_policy)
+        self._welcome_page.set_bundled_pack_available(False)
+        QMessageBox.information(
+            self,
+            tr("Rule Pack Unlocked"),
+            tr(
+                "Unlocked and activated {r} rule(s) and {l} logo template(s) in your local profile.\n"
+                "You won't need to enter this password again.",
+                r=r_cnt,
+                l=l_cnt,
+            ),
+        )
 
     # ------------------------------------------------------------------
     # Documents Table, Scanning, Review Studio & Clean ZIP Export

@@ -1032,6 +1032,66 @@ PL_TRANSLATIONS: dict[str, str] = {
     "Document approved ({done} of {total} reviewed). Pick another document from the left list to continue.": (
         "Dokument zatwierdzony ({done} z {total} sprawdzonych). Wybierz kolejny dokument z listy po lewej."
     ),
+    # --- Polish Court Cases, Zone-Scoped Logos & Encrypted .anonpack ---
+    "Sygnatura sprawy / akt": "Sygnatura sprawy / akt",
+    "Repeating Letterhead": "Powtarzający się nagłówek / logo",
+    "[Repeating Letterhead]": "[Powtarzający się nagłówek / logo]",
+    "Full Page": "Cała strona",
+    "Header (Top)": "Nagłówek (góra)",
+    "Footer (Bottom)": "Stopka (dół)",
+    "Header && Footer": "Nagłówek i stopka",
+    "Header & Footer": "Nagłówek i stopka",
+    "Where on the page to look for this logo (header/footer is faster and more accurate)": (
+        "Gdzie na stronie szukać tego logo (nagłówek/stopka działa szybciej i dokładniej)"
+    ),
+    "+ Variant": "+ Wariant",
+    "Add another sample crop (e.g. grayscale scan or footer version) to improve matching": (
+        "Dodaj kolejny wzorzec (np. skan czarno-biały lub wersję ze stopki), aby poprawić dopasowanie"
+    ),
+    "Add Logo Variant": "Dodaj wariant logo",
+    "{w} × {h} px  •  {n} variant(s)": "{w} × {h} px  •  {n} wariant(y)",
+    "Automatically detect repeating law-firm letterheads in header/footer": (
+        "Automatycznie wykrywaj powtarzające się logotypy firmowe w nagłówku i stopce"
+    ),
+    "Detects repeating embedded header/footer graphics across multi-page documents while preserving court titles and page numbers": (
+        "Wykrywa powtarzające się grafiki firmowe w nagłówku/stopce dokumentów wielostronicowych, chroniąc nazwy sądów i numery stron"
+    ),
+    "Import Rules / Encrypted Pack": "Importuj reguły / zaszyfrowany pakiet",
+    "Rule Packs & JSON (*.anonpack *.json)": "Pakiety reguł i JSON (*.anonpack *.json)",
+    "🔒 Export Pack...": "🔒 Eksportuj pakiet...",
+    "Export all global rules and logo templates into a password-protected .anonpack file": (
+        "Wyeksportuj wszystkie reguły globalne i szablony logo do zaszyfrowanego pliku .anonpack"
+    ),
+    "Export Encrypted Rule Pack": "Eksportuj zaszyfrowany pakiet reguł",
+    "Encrypted Rule Pack (*.anonpack)": "Zaszyfrowany pakiet reguł (*.anonpack)",
+    "Set Pack Password": "Ustaw hasło pakietu",
+    "Enter a strong passphrase (at least 6 characters) to encrypt this rule & logo pack:": (
+        "Wpisz silne hasło (co najmniej 6 znaków), aby zaszyfrować ten pakiet reguł i logo:"
+    ),
+    "Confirm Pack Password": "Potwierdź hasło pakietu",
+    "Re-enter the passphrase to confirm:": "Wpisz ponownie hasło, aby potwierdzić:",
+    "Password Too Short": "Hasło jest za krótkie",
+    "Please enter a passphrase of at least 6 characters.": "Wpisz hasło składające się z co najmniej 6 znaków.",
+    "Passwords Do Not Match": "Hasła nie są takie same",
+    "The two passwords did not match. Export cancelled.": "Wpisane hasła nie zgadzają się. Eksport anulowany.",
+    "Encrypted Pack Saved": "Zapisano zaszyfrowany pakiet",
+    "Saved password-protected pack ({r} rule(s), {l} logo(s)) to:\n{path}": (
+        "Zapisano zaszyfrowany pakiet ({r} reguł, {l} logo) w:\n{path}"
+    ),
+    "Unlock Rule Pack": "Odblokuj pakiet reguł",
+    "Enter the passphrase to unlock \"{name}\":": "Wpisz hasło, aby odblokować „{name}”:",
+    "Incorrect Password": "Nieprawidłowe hasło",
+    "The passphrase is incorrect or the pack file is damaged.": "Podane hasło jest nieprawidłowe lub plik pakietu jest uszkodzony.",
+    "Rule Pack Unlocked": "Pakiet reguł odblokowany",
+    "Unlocked and activated {r} rule(s) and {l} logo template(s) in your local profile.\nYou won't need to enter this password again.": (
+        "Odblokowano i aktywowano {r} reguł oraz {l} szablonów logo w Twoim lokalnym profilu.\nNie będzie już trzeba wpisywać tego hasła ponownie."
+    ),
+    "🔓 Unlock Bundled Pack...": "🔓 Odblokuj wbudowany pakiet...",
+    "Protected Rule Pack Available": "Dostępny chroniony pakiet reguł",
+    "This app includes an encrypted firm rules & logos pack. Enter your team passphrase once to activate it locally.": (
+        "Aplikacja zawiera zaszyfrowany pakiet reguł i logotypów firmowych. Wpisz hasło zespołu jeden raz, aby aktywować go lokalnie."
+    ),
+    "Unlock Once...": "Odblokuj raz...",
 }
 
 
@@ -1054,6 +1114,7 @@ _ENTITY_LABELS_PL: dict[str, str] = {
     "PL_REGON": "REGON",
     "PL_KRS": "KRS",
     "PL_ID_CARD": "Dowód osobisty",
+    "PL_CASE_NUMBER": "Sygnatura sprawy",
     "US_SSN": "US SSN",
     "UK_POSTCODE": "Kod pocztowy UK",
     "UK_NHS": "Numer NHS",
@@ -1091,6 +1152,7 @@ _ENTITY_LABELS_EN: dict[str, str] = {
     "PL_REGON": "REGON",
     "PL_KRS": "KRS",
     "PL_ID_CARD": "Polish ID Card",
+    "PL_CASE_NUMBER": "Court Case Number",
     "US_SSN": "US SSN",
     "UK_POSTCODE": "UK Postcode",
     "UK_NHS": "UK NHS",

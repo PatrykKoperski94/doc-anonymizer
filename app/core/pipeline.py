@@ -280,7 +280,7 @@ class AnonymizerPipeline:
             # Signal NER consumer that no more pages will arrive, while overlapping logo matching on `doc`!
             ner_q.put(None)
 
-            if active_logos and not (cancel_check is not None and cancel_check()):
+            if (active_logos or policy.auto_detect_repeating_letterheads) and not (cancel_check is not None and cancel_check()):
                 healthy_pages = [p for p in pages if not p.error_message]
                 if healthy_pages:
                     try:
@@ -290,6 +290,7 @@ class AnonymizerPipeline:
                             active_logos,
                             on_page_progress=_ocr_cb,
                             cancel_check=cancel_check,
+                            auto_detect_repeating_letterheads=policy.auto_detect_repeating_letterheads,
                         )
                     except Exception:
                         # Never fail the entire document if visual logo matching throws on a weird page
@@ -715,7 +716,7 @@ class AnonymizerPipeline:
 
         active_logos = [t for t in policy.logo_templates if t.enabled and t.image_b64]
         healthy_pages = [p for p in analysis.pages if not p.error_message]
-        if active_logos and healthy_pages and analysis.input_path.exists() and not (cancel_check is not None and cancel_check()):
+        if (active_logos or policy.auto_detect_repeating_letterheads) and healthy_pages and analysis.input_path.exists() and not (cancel_check is not None and cancel_check()):
             doc = open_as_pdf_document(analysis.input_path)
             try:
                 def _logo_cb(done_p: int, tot_p: int, stage: str) -> None:
@@ -730,13 +731,21 @@ class AnonymizerPipeline:
                             active_logos,
                             on_page_progress=_logo_cb,
                             cancel_check=cancel_check,
+                            auto_detect_repeating_letterheads=policy.auto_detect_repeating_letterheads,
                         )
                     )
                 except Exception:
                     pass
             finally:
-                doc.close()
+                with PYMUPDF_LOCK:
+                    doc.close()
 
+        fresh_matches = apply_document_coreference(
+            analysis.pages,
+            fresh_matches,
+            policy=policy,
+            suppress_check=self.feedback_learner.is_suppressed,
+        )
         fresh_matches.extend(manual_boxes)
         fresh_matches.sort(key=lambda m: (m.page_index, m.start_char))
         analysis.matches = fresh_matches

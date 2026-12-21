@@ -43,6 +43,7 @@ class WelcomePage(QWidget):
     new_session_requested = Signal()
     browse_sessions_requested = Signal()
     open_session_requested = Signal(str)  # session_id
+    unlock_bundled_pack_requested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -104,6 +105,34 @@ class WelcomePage(QWidget):
             steps_row.addWidget(card, 1)
         lay.addLayout(steps_row)
 
+        # Optional one-time Unlock Card for bundled encrypted firm pack (hidden once unlocked)
+        self._pack_banner = QFrame()
+        self._pack_banner.setObjectName("card")
+        pb_lay = QHBoxLayout(self._pack_banner)
+        pb_lay.setContentsMargins(16, 12, 16, 12)
+        pb_lay.setSpacing(14)
+        pb_txt = QVBoxLayout()
+        pb_txt.setSpacing(2)
+        pb_title = QLabel(tr("Protected Rule Pack Available"))
+        pb_title.setObjectName("cardTitle")
+        pb_sub = QLabel(
+            tr(
+                "This app includes an encrypted firm rules & logos pack. "
+                "Enter your team passphrase once to activate it locally."
+            )
+        )
+        pb_sub.setObjectName("mutedLabel")
+        pb_sub.setWordWrap(True)
+        pb_txt.addWidget(pb_title)
+        pb_txt.addWidget(pb_sub)
+        pb_lay.addLayout(pb_txt, 1)
+        btn_unlock = QPushButton(tr("Unlock Once..."))
+        btn_unlock.setObjectName("primaryBtn")
+        btn_unlock.clicked.connect(self.unlock_bundled_pack_requested.emit)
+        pb_lay.addWidget(btn_unlock, alignment=Qt.AlignmentFlag.AlignVCenter)
+        self._pack_banner.setVisible(False)
+        lay.addWidget(self._pack_banner)
+
         # Recent Sessions section
         rec_hdr = QHBoxLayout()
         lbl_rec = QLabel(tr("Recent Sessions"))
@@ -124,6 +153,9 @@ class WelcomePage(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(scroll)
+
+    def set_bundled_pack_available(self, available: bool) -> None:
+        self._pack_banner.setVisible(bool(available))
 
     def refresh_recent(self, sessions: list[SessionData]) -> None:
         while self._recent_lay.count():

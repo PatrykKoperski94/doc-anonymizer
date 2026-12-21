@@ -124,6 +124,7 @@ DEFAULT_PII_ENTITIES: list[str] = [
     "PL_REGON",
     "PL_KRS",
     "PL_ID_CARD",
+    "PL_CASE_NUMBER",
     "PL_POSTAL_CODE",
     "US_SSN",
     "UK_POSTCODE",
@@ -136,6 +137,8 @@ class LogoTemplate(BaseModel):
     id: str = Field(default_factory=lambda: f"logo-{uuid.uuid4().hex[:8]}")
     name: str
     image_b64: str  # Base64-encoded PNG crop (self-contained inside policy/session JSON)
+    variant_images_b64: list[str] = Field(default_factory=list)  # Extra color/grayscale/header/footer crops
+    zone: str = "full"  # "full" | "header" | "footer" | "header_footer"
     enabled: bool = True
     threshold: float = Field(default=0.78, ge=0.55, le=0.98)
     width_px: int = 0
@@ -145,7 +148,7 @@ class LogoTemplate(BaseModel):
 class PolicyConfig(BaseModel):
     """Complete anonymization configuration persisted as policy.json."""
 
-    policy_version: int = 2
+    policy_version: int = 3
     languages: list[str] = Field(default_factory=lambda: ["en", "pl"])
     default_pii_enabled: bool = True
     enabled_pii_entities: list[str] = Field(default_factory=lambda: list(DEFAULT_PII_ENTITIES))
@@ -154,6 +157,7 @@ class PolicyConfig(BaseModel):
     ocr_dpi: int = Field(default=200, ge=100, le=400)
     processing_workers: int = Field(default=0, ge=0, le=16)  # 0 = Auto-detect optimal worker count
     use_gpu_acceleration: bool = True  # DirectML GPU (Intel/AMD/NVIDIA) + OpenCL logos, auto CPU fallback
+    auto_detect_repeating_letterheads: bool = False  # Auto-flag unknown-firm repeating header/footer emblems
     export_markdown: bool = True
     export_docx_images: bool = True
     semantic_enabled: bool = True

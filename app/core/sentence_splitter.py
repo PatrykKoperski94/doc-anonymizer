@@ -17,8 +17,10 @@ _NON_BREAKING_ABBREVS: set[str] = {
     "ul", "al", "os", "pl", "lok", "m", "św", "sw", "ur", "sygn", "rej",
     "nr", "art", "ust", "pkt", "lit", "par", "poz",
     "np", "tj", "tzw", "m.in", "w", "dn", "zam", "tel", "kom",
-    "sp", "k.c", "k.p", "k.p.c", "dz", "u", "mgr", "inż", "p.p.h.u", "f.h.u", "p.h.u",
+    "sp", "k.c", "k.p", "k.p.c", "k.p.k", "k.s.h", "dz", "u", "mgr", "inż", "p.p.h.u", "f.h.u", "p.h.u",
     "hab", "lek", "mec", "adw", "r.pr", "zł", "tys", "mln", "mld", "godz",
+    # Polish court & prosecutor register abbreviations (never end a sentence)
+    "ds", "ko", "oz", "pa", "pc", "pn", "po", "dsn", "wz", "ns-rej", "dz.kw", "str", "m.st",
 }
 
 _SENTENCE_BOUNDARY_RE = re.compile(
@@ -112,6 +114,14 @@ def split_sentences(
             # Skip decimal numbers like 12.50 or numbered dates like 12.05.2026.
             after_pos = match.start() + 1
             if after_pos < length and text[after_pos].isdigit():
+                continue
+            # Keep Polish prosecutor case codes intact (e.g. '4102-1. Ds. 55.2021')
+            if re.search(r"\b\d{4}-\d{1,2}$", before.rstrip()):
+                continue
+            # Keep Polish court dotted Roman divisions intact (e.g. 'I. C. 123/24', 'III. 2. GC 45/25')
+            if re.search(r"\b[IVXLCDM]{1,5}$", before.rstrip()) and re.match(
+                r"\s+(?:\d{1,2}\.?|[A-Z]{1,4}\.?)\s+\d", text[after_pos : after_pos + 24]
+            ):
                 continue
             if _ends_with_abbreviation(before):
                 continue

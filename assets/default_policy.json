@@ -1,5 +1,5 @@
 {
-  "policy_version": 2,
+  "policy_version": 3,
   "languages": ["en", "pl"],
   "default_pii_enabled": true,
   "enabled_pii_entities": [
@@ -17,6 +17,7 @@
     "PL_REGON",
     "PL_KRS",
     "PL_ID_CARD",
+    "PL_CASE_NUMBER",
     "PL_POSTAL_CODE",
     "US_SSN",
     "UK_POSTCODE"

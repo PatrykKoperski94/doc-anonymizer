@@ -208,11 +208,14 @@ class PolishIdCardRecognizer(PatternRecognizer):
     """Detects and checksum-validates Polish ID card numbers (Dowod osobisty)."""
 
     def __init__(self, supported_language: str = "pl") -> None:
+        # In English-only text require context (prevents random 3-letter+6-digit serial codes);
+        # in Polish text checksum-validated AAA123456 is high-confidence.
+        base_score = 0.85 if supported_language == "pl" else 0.35
         patterns = [
             Pattern(
                 name="pl_id_card",
                 regex=r"\b[A-Z]{3}[\s\-]?\d{6}\b",
-                score=0.85,
+                score=base_score,
             )
         ]
         super().__init__(
@@ -257,8 +260,8 @@ class PolishPostalCodeRecognizer(PatternRecognizer):
         patterns = [
             Pattern(
                 name="pl_postal_code",
-                regex=r"(?<!\d)\d{2}-\d{3}(?!\d)",
-                score=0.45,
+                regex=r"(?<![\d\-])\d{2}-\d{3}(?![\d\-])",
+                score=0.30,  # Requires address/city context boost so bare XX-XXX codes don't false-trigger
             )
         ]
         super().__init__(
@@ -266,9 +269,10 @@ class PolishPostalCodeRecognizer(PatternRecognizer):
             supported_language=supported_language,
             patterns=patterns,
             context=[
-                "ul.", "al.", "os.", "pl.", "kod", "pocztowy", "adres", "zam.",
-                "warszawa", "kraków", "krakow", "wrocław", "wroclaw", "gdańsk",
-                "gdansk", "poznań", "poznan", "łódź", "lodz", "katowice", "poland", "polska",
+                "ul.", "al.", "os.", "pl.", "kod", "pocztowy", "adres", "zam.", "siedziba",
+                "warszawa", "kraków", "krakow", "wrocław", "wroclaw", "gdańsk", "lublin",
+                "gdansk", "poznań", "poznan", "łódź", "lodz", "katowice", "szczecin",
+                "bydgoszcz", "białystok", "bialystok", "rzeszów", "rzeszow", "poland", "polska",
             ],
             name=f"PolishPostalCodeRecognizer_{supported_language}",
         )
@@ -661,6 +665,124 @@ class LabeledPersonNameRecognizer(EntityRecognizer):
         return hits
 
 
+class PolishCaseNumberRecognizer(EntityRecognizer):
+    """Detects Polish court & prosecutor case numbers (sygnatura sprawy / sygnatura akt).
+
+    Covers:
+    - Common courts (sądy powszechne): 'I C 123/24', 'III 2 GC 45/25', 'I. C. 123/24',
+      'I Ns-Rej. KRS 12/23', 'IV Pa 18/25', 'VII AGa 512/23', 'II K 90/24', 'Km 1234/24'
+    - Supreme / Administrative courts (SN / NSA / WSA): 'I KZP 17/22', 'II FSK 20/04',
+      'III OSK 142/23', 'II SA/Wa 1234/24', 'I SA/Kr 88/25', 'II CSKP 410/22'
+    - Prosecutor's office (prokuratura): '4102-1. Ds. 55.2021', 'PR 1 Ds. 123.2024',
+      'PO II Ds 45/23', '1 Ds 456/24'
+    - Context-gated OCR typo recovery: 'Sygn. akt: 1 C 123 / 24' or 'Sygn. akt: l C 45/25'
+      (only when preceded by sygn./sygnatura/nr sprawy).
+    """
+
+    # Official Polish judicial repertorium codes (strict allowlist prevents fraction/bullet false positives).
+    _REPERTORIA = (
+        r"Ns\-Rej\.?\s*KRS|Dz\.?\s*Kw|"
+        r"CSKP|CSK|CN|CZP|CZ|KZP|KK|KS|FSK|OSK|GSK|SAB|SA(?:/[A-ZŁŚŻŹ][a-ząćęłńóśźż]{1,2})?|"
+        r"ACa|ACz|AGa|AGz|AKa|AKz|GNc|GCo|GC|Ga|GUp|GU|GRp|GRz|GRs|GR|GZ|GKm|"
+        r"RNsm|RCz|RC|Nsm|Nc|Ns|Ca|Cz|Co|Pa|Pz|Np|Ua|Uz|Kp|Ko|Ka|Kmp|Kms|Km|Ws|"
+        r"C|K|P|U|R|W"
+    )
+
+    # 1. Standard court case number with Roman division: e.g. 'I C 123/24', 'III 2 GC 45/25', 'II SA/Wa 1234/24'
+    _COURT_RE = re.compile(
+        rf"(?<![A-Za-z0-9ĄĆĘŁŃÓŚŹŻąćęłńóśźż])"
+        rf"(?P<case>"
+        rf"(?:[IVXLCDM]{{1,5}}\.?)"
+        rf"(?:\s+\d{{1,2}}\.?)?"
+        rf"\s+(?:{_REPERTORIA})\.?"
+        rf"\s+\d{{1,6}}\s*/\s*(?P<yr>\d{{2,4}})"
+        rf"(?:\s*\([A-Za-z0-9\-]+\))?"
+        rf")"
+        rf"(?![A-Za-z0-9/])"
+    )
+
+    # 2. Bailiff / single-register codes without Roman division (requires sygn. context or specific prefix like Km/GUp/SA/Wa)
+    _BAILIFF_OR_WSA_RE = re.compile(
+        r"(?<![A-Za-z0-9ĄĆĘŁŃÓŚŹŻąćęłńóśźż])"
+        r"(?P<case>(?:Km|Kmp|Kms|GKm|GUp|GRp|GRs)\s+\d{1,6}\s*/\s*(?P<yr>\d{2,4}))"
+        r"(?![A-Za-z0-9/])"
+    )
+
+    # 3. Prosecutor's office: '4102-1. Ds. 55.2021', 'PR 1 Ds. 123.2024', 'PO II Ds 45/23', '1 Ds 456/24'
+    _PROSECUTOR_RE = re.compile(
+        r"(?<![A-Za-z0-9])"
+        r"(?P<case>"
+        r"(?:\d{4}\-\d{1,2}\.?|(?:PR|PO|PK)\s+(?:[IVX]{1,4}|\d{1,2})\.?|\d{1,2})\s+"
+        r"(?:Ds|Ko|Oz|Pa|Pc|Pn|Po|Dsn|WZ)\.?\s+"
+        r"\d{1,6}\s*[./]\s*(?P<yr>\d{2,4})"
+        r")"
+        r"(?![A-Za-z0-9/])"
+    )
+
+    # 4. Context-gated OCR-garbled leading Roman numeral ('1'/'l' for 'I', '11'/'ll' for 'II')
+    # ONLY triggered immediately after 'sygn.', 'sygn. akt', 'sygnatura', 'nr sprawy', 'akt sprawy'.
+    _OCR_LABELED_RE = re.compile(
+        rf"(?i)\b(?:sygn(?:\.|atura)?(?:\s+(?:akt|sprawy))?|nr\s+sprawy|akt\s+sprawy)\s*[:\-]?\s*"
+        rf"(?P<case>"
+        rf"(?:[IVXLCDM1l]{{1,5}}\.?)"
+        rf"(?:\s+\d{{1,2}}\.?)?"
+        rf"\s+(?:{_REPERTORIA})\.?"
+        rf"\s+\d{{1,6}}\s*[/|]\s*(?P<yr>\d{{2,4}})"
+        rf")"
+        rf"(?![A-Za-z0-9/])"
+    )
+
+    def __init__(self, supported_language: str = "pl") -> None:
+        super().__init__(
+            supported_entities=["PL_CASE_NUMBER"],
+            supported_language=supported_language,
+            name=f"PolishCaseNumberRecognizer_{supported_language}",
+        )
+
+    def load(self) -> None:
+        return None
+
+    @staticmethod
+    def _is_realistic_year(yr_str: str) -> bool:
+        if len(yr_str) == 2:
+            y = int(yr_str)
+            return (0 <= y <= 35) or (80 <= y <= 99)
+        if len(yr_str) == 4:
+            y = int(yr_str)
+            return 1980 <= y <= 2035
+        return False
+
+    def analyze(self, text: str, entities: list[str], nlp_artifacts=None) -> list[RecognizerResult]:
+        if "PL_CASE_NUMBER" not in entities:
+            return []
+        hits: list[RecognizerResult] = []
+        seen: set[tuple[int, int]] = set()
+
+        for rx, score in (
+            (self._PROSECUTOR_RE, 0.92),
+            (self._COURT_RE, 0.90),
+            (self._BAILIFF_OR_WSA_RE, 0.85),
+            (self._OCR_LABELED_RE, 0.88),
+        ):
+            for m in rx.finditer(text):
+                yr = m.group("yr")
+                if not self._is_realistic_year(yr):
+                    continue
+                s, e = m.start("case"), m.end("case")
+                if (s, e) in seen:
+                    continue
+                seen.add((s, e))
+                hits.append(
+                    RecognizerResult(
+                        entity_type="PL_CASE_NUMBER",
+                        start=s,
+                        end=e,
+                        score=score,
+                    )
+                )
+        return hits
+
+
 def build_custom_recognizers(languages: list[str]) -> list[EntityRecognizer]:
     """Instantiate custom EN/PL recognizers registered for every active language."""
     recognizers: list[EntityRecognizer] = []
@@ -675,6 +797,7 @@ def build_custom_recognizers(languages: list[str]) -> list[EntityRecognizer]:
             PolishKrsRecognizer(supported_language=lang),
             PolishIdCardRecognizer(supported_language=lang),
             PolishNrbIbanRecognizer(supported_language=lang),
+            PolishCaseNumberRecognizer(supported_language=lang),
             PolishPostalCodeRecognizer(supported_language=lang),
             PolishPhoneRecognizer(supported_language=lang),
             LabeledPhoneRecognizer(supported_language=lang),

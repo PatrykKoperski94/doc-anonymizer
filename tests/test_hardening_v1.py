@@ -186,7 +186,7 @@ def test_dates_excluded_by_default_and_toggleable_plus_v2_migration(tmp_path: Pa
         encoding="utf-8",
     )
     migrated = load_policy(legacy_path)
-    assert migrated.policy_version == 2
+    assert migrated.policy_version >= 2
     assert "DATE_TIME" not in migrated.enabled_pii_entities
     assert "STREET_ADDRESS" in migrated.enabled_pii_entities
     assert "UK_POSTCODE" in migrated.enabled_pii_entities

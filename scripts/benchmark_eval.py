@@ -1135,6 +1135,684 @@ def build_benchmark_corpus() -> list[BenchmarkDoc]:
                 "Model X-200",
             ],
         ),
+        # ===================================================================
+        # DOCS 41-48: POLISH COURT & PROSECUTOR CASE NUMBERS (SYGNATURA SPRAWY)
+        # ===================================================================
+        BenchmarkDoc(
+            name="41_pl_court_civil_lawsuit",
+            kind="digital_pdf",
+            pages_lines=[[
+                "POZEW O ZAPŁATĘ",
+                "Sygn. akt: I C 1234/24",
+                "",
+                "Powód: Tomasz Zieliński, PESEL 82041502315, zam. ul. Długa 14/3, 31-147 Kraków",
+                "Pozwany: Delta Budownictwo Sp. z o.o., NIP 5261040828, KRS 0000123456",
+                "",
+                "Na podstawie art. 415 k.c. oraz art. 129 § 1 k.p.c. wnoszę o zasądzenie 1/2 kosztów.",
+                "Uzasadnienie: Kwota roszczenia wynosi 18 500,00 PLN zgodnie z Załącznikiem nr 1.",
+            ]],
+            must_redact=[
+                "I C 1234/24",
+                "Tomasz Zieliński",
+                "82041502315",
+                "ul. Długa 14/3",
+                "Delta Budownictwo Sp. z o.o.",
+                "5261040828",
+                "0000123456",
+            ],
+            must_keep=[
+                "POZEW O ZAPŁATĘ",
+                "art. 415 k.c.",
+                "1/2 kosztów",
+                "Uzasadnienie",
+                "18 500,00 PLN",
+            ],
+        ),
+        BenchmarkDoc(
+            name="42_pl_court_commercial_krs_and_sn",
+            kind="digital_pdf",
+            pages_lines=[[
+                "POSTANOWIENIE SĄDU",
+                "Sygnatura akt: III 2 GC 45/25 oraz sprawa rejestrowa I Ns-Rej. KRS 128/24",
+                "W związku z uchwałą Sądu Najwyższego sygn. I KZP 17/22 oraz wyrokiem II CSKP 410/22.",
+                "",
+                "Pełnomocnik: adw. Agnieszka Kamińska, tel. +48 602 888 999, biuro@kaminska-lex.pl",
+                "Pouczenie: Zgodnie z Dz. U. z 2024 r. poz. 1061 zażalenie przysługuje w terminie 7 dni.",
+            ]],
+            must_redact=[
+                "III 2 GC 45/25",
+                "I Ns-Rej. KRS 128/24",
+                "I KZP 17/22",
+                "II CSKP 410/22",
+                "Agnieszka Kamińska",
+                "+48 602 888 999",
+                "biuro@kaminska-lex.pl",
+            ],
+            must_keep=[
+                "POSTANOWIENIE SĄDU",
+                "Pouczenie",
+                "Dz. U. z 2024 r. poz. 1061",
+                "terminie 7 dni",
+            ],
+        ),
+        BenchmarkDoc(
+            name="43_pl_admin_court_wsa_nsa",
+            kind="digital_pdf",
+            pages_lines=[[
+                "SKARGA KASACYJNA",
+                "Sygn. akt WSA: II SA/Wa 1842/24",
+                "Poprzednie orzeczenie NSA: I FSK 20/04 oraz III OSK 512/23",
+                "",
+                "Skarżący: Marek Lewandowski, ul. Słoneczna 9, 80-299 Gdańsk",
+                "Podstawę prawną stanowią przepisy Ordynacji podatkowej oraz rozdział 3/4 ustawy.",
+            ]],
+            must_redact=[
+                "II SA/Wa 1842/24",
+                "I FSK 20/04",
+                "III OSK 512/23",
+                "Marek Lewandowski",
+                "ul. Słoneczna 9",
+            ],
+            must_keep=[
+                "SKARGA KASACYJNA",
+                "Ordynacji podatkowej",
+                "3/4 ustawy",
+            ],
+        ),
+        BenchmarkDoc(
+            name="44_pl_prosecutor_and_bailiff",
+            kind="digital_pdf",
+            pages_lines=[[
+                "ZAWIADOMIENIE O WSZCZĘCIU POSTĘPOWANIA",
+                "Sygnatura sprawy: 4102-1. Ds. 55.2021",
+                "Akta powiązane: PR 1 Ds. 123.2024 oraz egzekucja komornicza Km 890/24",
+                "",
+                "Pokrzywdzony: Paweł Wójcik, e-mail: p.wojcik@poczta-demo.pl",
+                "Postępowanie prowadzone jest na podstawie przepisów Kodeksu postępowania karnego.",
+            ]],
+            must_redact=[
+                "4102-1. Ds. 55.2021",
+                "PR 1 Ds. 123.2024",
+                "Km 890/24",
+                "Paweł Wójcik",
+                "p.wojcik@poczta-demo.pl",
+            ],
+            must_keep=[
+                "ZAWIADOMIENIE O WSZCZĘCIU POSTĘPOWANIA",
+                "Kodeksu postępowania karnego",
+            ],
+        ),
+        BenchmarkDoc(
+            name="45_pl_court_scanned_ocr_case_id",
+            kind="scanned_pdf",
+            pages_lines=[[
+                "PROTOKÓŁ ROZPRAWY",
+                "Sygn. akt: IV Pa 78/25",
+                "Sprawa z powództwa: Joanna Dąbrowska",
+                "Przeciwko: Nordik Logistyka S.A.",
+                "Strona 1 z 2 — Protokół sporządzono bez uwag.",
+            ]],
+            must_redact=[
+                "IV Pa 78/25",
+                "Joanna Dąbrowska",
+                "Nordik Logistyka S.A.",
+            ],
+            must_keep=[
+                "PROTOKÓŁ ROZPRAWY",
+                "Strona 1 z 2",
+            ],
+        ),
+        BenchmarkDoc(
+            name="46_pl_court_ocr_typo_case_id",
+            kind="digital_pdf",
+            pages_lines=[[
+                "WEZWANIE NA TERMIN",
+                "Sygn. akt: 1 C 412 / 25",
+                "Sygnatura sprawy: ll GC 88/24",
+                "Wezwany świadek: Michał Kaczmarek, tel. 609 333 444",
+                "Należy stawić się osobiście w sali rozpraw nr 12.",
+            ]],
+            must_redact=[
+                "1 C 412 / 25",
+                "ll GC 88/24",
+                "Michał Kaczmarek",
+                "609 333 444",
+            ],
+            must_keep=[
+                "WEZWANIE NA TERMIN",
+                "sali rozpraw nr 12",
+            ],
+        ),
+        BenchmarkDoc(
+            name="47_pl_multipage_coref_lawsuit",
+            kind="digital_pdf",
+            pages_lines=[
+                [
+                    "ODPOWIEDŹ NA POZEW",
+                    "Sygn. akt: VII AGa 512/23",
+                    "Pozwany: Krzysztof Mazur reprezentowany przez pełnomocnika.",
+                    "Uzasadnienie merytoryczne zostało podzielone na trzy sekcje.",
+                ],
+                [
+                    "Ciąg dalszy uzasadnienia — Strona 2 z 2",
+                    "W dniu rozprawy Mazur przedstawił dokumenty rozliczeniowe.",
+                    "Wnosimy o oddalenie powództwa w całości oraz zasądzenie kosztów procesu.",
+                ],
+            ],
+            must_redact=[
+                "VII AGa 512/23",
+                "Krzysztof Mazur",
+                "Mazur",
+            ],
+            must_keep=[
+                "ODPOWIEDŹ NA POZEW",
+                "Strona 2 z 2",
+                "oddalenie powództwa w całości",
+            ],
+        ),
+        BenchmarkDoc(
+            name="48_pl_utility_bill_with_energy_bait",
+            kind="digital_pdf",
+            pages_lines=[[
+                "FAKTURA ZA ENERGIĘ ELEKTRYCZNĄ",
+                "Taryfa G11 — Rozliczenie roczne energii czynnej i opłaty dystrybucyjnej",
+                "",
+                "Odbiorca: Ewa Szymańska, ul. Lipowa 22/7, 50-120 Wrocław",
+                "Numer konta do wpłaty: PL61 1090 1014 0000 0712 1981 2874",
+                "Telefon kontaktowy: +48 71 345 67 89",
+                "",
+                "Zużycie: 1 240 kWh. Energia czynna całodobowa oraz opłata sieciowa zmienna.",
+                "Moc umowna: 12 kW. Licznik dwutaryfowy — odczyt zdalny.",
+            ]],
+            must_redact=[
+                "Ewa Szymańska",
+                "ul. Lipowa 22/7",
+                "PL61 1090 1014 0000 0712 1981 2874",
+                "+48 71 345 67 89",
+            ],
+            must_keep=[
+                "Taryfa G11",
+                "Energia czynna całodobowa",
+                "Moc umowna: 12 kW",
+                "Licznik dwutaryfowy",
+            ],
+        ),
+        # ===================================================================
+        # DOCS 49-58: ZERO-PII HEAVY FALSE-POSITIVE BAIT CORPUS (MUST BE 0 HITS!)
+        # ===================================================================
+        BenchmarkDoc(
+            name="49_pl_invoice_headers_zero_pii",
+            kind="digital_pdf",
+            pages_lines=[[
+                "FAKTURA VAT — ZESTAWIENIE POZYCJI",
+                "Lp. | Nazwa towaru lub usługi | Jednostka | Ilość | Cena netto | Stawka VAT | Wartość brutto",
+                "1 | Usługa doradcza standardowa | szt. | 2 | 1 000,00 PLN | 23% | 2 460,00 PLN",
+                "Razem do zapłaty: 2 460,00 PLN (słownie: dwa tysiące czterysta sześćdziesiąt złotych).",
+                "Sposób zapłaty: Przelew bankowy. Termin płatności: 14 dni od daty wystawienia.",
+                "Data wystawienia | Data sprzedaży | Uwagi | Podpis osoby upoważnionej do odbioru",
+            ]],
+            must_redact=[],
+            must_keep=[
+                "FAKTURA VAT",
+                "Wartość brutto",
+                "Przelew bankowy",
+                "Termin płatności",
+            ],
+        ),
+        BenchmarkDoc(
+            name="50_pl_court_boilerplate_zero_pii",
+            kind="digital_pdf",
+            pages_lines=[[
+                "POUCZENIE PROCESOWE — POSTANOWIENIA OGÓLNE",
+                "Zgodnie z przepisami Kodeksu postępowania cywilnego oraz Kodeksu cywilnego",
+                "strony postępowania (Powód, Pozwany, Pełnomocnik, Świadek, Biegły) mają obowiązek",
+                "przedstawiać dowody zgodnie z art. 98 § 1 k.p.c. oraz art. 415 k.c.",
+                "Załącznik nr 1 stanowi wzór wniosku o uzasadnienie orzeczenia.",
+                "Ustawa z dnia publikacji w Dzienniku Ustaw poz. 1061. Strona 1 z 4.",
+            ]],
+            must_redact=[],
+            must_keep=[
+                "Kodeksu postępowania cywilnego",
+                "Powód, Pozwany, Pełnomocnik",
+                "art. 98 § 1 k.p.c.",
+                "Strona 1 z 4",
+            ],
+        ),
+        BenchmarkDoc(
+            name="51_pl_utility_tariff_zero_pii",
+            kind="digital_pdf",
+            pages_lines=[[
+                "TARYFA DLA ENERGII ELEKTRYCZNEJ — INFORMACJA OGÓLNA",
+                "Grupa taryfowa G11 oraz G12: Strefa dzienna i Strefa nocna.",
+                "Energia elektryczna czynna rozliczana jest według stawek netto i brutto.",
+                "Opłata dystrybucyjna stała, opłata jakościowa, opłata OZE oraz opłata mocowa.",
+                "Faktura prognozowa oraz Rozliczenie roczne na podstawie odczytu licznika.",
+                "Moc umowna określona w warunkach przyłączenia dla gospodarstw domowych.",
+            ]],
+            must_redact=[],
+            must_keep=[
+                "Energia elektryczna czynna",
+                "Strefa dzienna",
+                "Opłata dystrybucyjna stała",
+                "Faktura prognozowa",
+            ],
+        ),
+        BenchmarkDoc(
+            name="52_pl_hr_regulations_zero_pii",
+            kind="digital_pdf",
+            pages_lines=[[
+                "REGULAMIN PRACY I WYNAGRADZANIA",
+                "Rozdział I. Postanowienia ogólne i Czas pracy.",
+                "Pracownikowi przysługuje Urlop wypoczynkowy zgodnie z Kodeksem pracy.",
+                "Wynagrodzenie zasadnicze wypłacane jest raz w miesiącu z dołu.",
+                "Bezpieczeństwo i Higiena Pracy (BHP) obowiązuje na wszystkich stanowiskach.",
+                "Składki na ubezpieczenia społeczne regulują odrębne przepisy ZUS oraz NFZ.",
+            ]],
+            must_redact=[],
+            must_keep=[
+                "REGULAMIN PRACY",
+                "Urlop wypoczynkowy",
+                "Wynagrodzenie zasadnicze",
+                "ZUS oraz NFZ",
+            ],
+        ),
+        BenchmarkDoc(
+            name="53_pl_medical_guidelines_zero_pii",
+            kind="digital_pdf",
+            pages_lines=[[
+                "ZALECENIA PO ZABIEGU — INSTRUKCJA OGÓLNA",
+                "Rozpoznanie wstępne wymaga regularnej kontroli parametrów życiowych.",
+                "Dawkowanie podstawowe: Paracetamol 500 mg co 8 godzin w razie bólu.",
+                "Alternatywnie Ibuprofen 400 mg po posiłku, maksymalnie 3 razy na dobę.",
+                "Badanie kontrolne oraz pomiar ciśnienia tętniczego po upływie 14 dni.",
+                "Karta wypisowa i Wynik badania do wglądu podczas wizyty kontrolnej.",
+            ]],
+            must_redact=[],
+            must_keep=[
+                "ZALECENIA PO ZABIEGU",
+                "Paracetamol 500 mg",
+                "Ibuprofen 400 mg",
+                "Badanie kontrolne",
+            ],
+        ),
+        BenchmarkDoc(
+            name="54_en_saas_terms_zero_pii",
+            kind="digital_pdf",
+            pages_lines=[[
+                "STANDARD TERMS AND CONDITIONS",
+                "Section 1. Definitions, Scope, and Deliverables.",
+                "Section 2. Intellectual Property, Confidential Information, and License Grant.",
+                "Section 3. Indemnification, Limitation of Liability, and Force Majeure.",
+                "Section 4. Governing Law, Arbitration, Severability, and Counterparts.",
+                "Exhibit A: Statement of Work, Milestones, and Service Level Objectives.",
+            ]],
+            must_redact=[],
+            must_keep=[
+                "STANDARD TERMS AND CONDITIONS",
+                "Intellectual Property",
+                "Force Majeure",
+                "Limitation of Liability",
+                "Statement of Work",
+            ],
+        ),
+        BenchmarkDoc(
+            name="55_en_invoice_table_zero_pii",
+            kind="digital_pdf",
+            pages_lines=[[
+                "COMMERCIAL INVOICE TEMPLATE",
+                "Item | Description | Qty | Unit Price | Tax Rate | Line Total",
+                "1 | Annual Maintenance Subscription | 1 | 500.00 USD | 0% | 500.00 USD",
+                "Subtotal: 500.00 USD | Tax: 0.00 USD | Total Due: 500.00 USD",
+                "Payment Terms: Net 30 Days. Shipping Method: Standard Freight.",
+                "Packing Slip and Purchase Order reference attached on Page 1 of 1.",
+            ]],
+            must_redact=[],
+            must_keep=[
+                "COMMERCIAL INVOICE TEMPLATE",
+                "Unit Price",
+                "Net 30 Days",
+                "Standard Freight",
+                "Purchase Order",
+            ],
+        ),
+        BenchmarkDoc(
+            name="56_en_tech_architecture_zero_pii",
+            kind="digital_pdf",
+            pages_lines=[[
+                "SYSTEM ARCHITECTURE SPECIFICATION",
+                "Primary components: Load Balancer, REST API Gateway, and Relational Database.",
+                "Caching layer runs in-memory with automated nightly snapshots and Backup Schedule.",
+                "Security controls: TLS 1.3 encryption, Firewall Rules, and SSL Certificate rotation.",
+                "Disaster Recovery objectives and Release Notes are reviewed quarterly.",
+            ]],
+            must_redact=[],
+            must_keep=[
+                "SYSTEM ARCHITECTURE SPECIFICATION",
+                "Load Balancer",
+                "Firewall Rules",
+                "Disaster Recovery",
+                "Release Notes",
+            ],
+        ),
+        BenchmarkDoc(
+            name="57_pl_scanned_blank_form_zero_pii",
+            kind="scanned_pdf",
+            pages_lines=[[
+                "FORMULARZ WNIOSKU — WZÓR",
+                "Imię i nazwisko:",
+                "Adres zamieszkania:",
+                "Numer PESEL:",
+                "Telefon kontaktowy:",
+                "Podpis wnioskodawcy:",
+                "Załączniki i Uwagi dodatkowe:",
+            ]],
+            must_redact=[],
+            must_keep=[
+                "FORMULARZ WNIOSKU",
+                "Imię i nazwisko",
+                "Podpis wnioskodawcy",
+            ],
+        ),
+        BenchmarkDoc(
+            name="58_en_scanned_blank_form_zero_pii",
+            kind="scanned_pdf",
+            pages_lines=[[
+                "CUSTOMER ONBOARDING FORM",
+                "Full Name:",
+                "Billing Address:",
+                "Account Number:",
+                "Authorized Signature:",
+                "Standard Terms and Conditions — Appendix B — Page 1 of 3",
+            ]],
+            must_redact=[],
+            must_keep=[
+                "CUSTOMER ONBOARDING FORM",
+                "Authorized Signature",
+                "Appendix B",
+            ],
+        ),
+        # ===================================================================
+        # DOCS 59-70: MIXED REAL-WORLD STRESS, HYPHENATION, SCANS & BILINGUAL
+        # ===================================================================
+        BenchmarkDoc(
+            name="59_pl_hyphenated_linebreaks",
+            kind="digital_pdf",
+            pages_lines=[[
+                "NOTATKA ZE SPOTKANIA",
+                "Osoba odpowiedzialna: Katarzyna Wiś-\nniewska, kontakt: k.wisniewska@doradztwo-\ndemo.pl",
+                "Numer telefonu bezpośredniego: +48 501 222 333.",
+                "Spotkanie dotyczyło harmonogramu wdrożenia i wymagań technicznych.",
+            ]],
+            must_redact=[
+                "k.wisniewska@doradztwo",
+                "+48 501 222 333",
+            ],
+            must_keep=[
+                "NOTATKA ZE SPOTKANIA",
+                "harmonogramu wdrożenia",
+            ],
+        ),
+        BenchmarkDoc(
+            name="60_pl_law_firm_engagement_letter",
+            kind="digital_pdf",
+            pages_lines=[[
+                "UMOWA O ŚWIADCZENIE USŁUG PRAWNYCH",
+                "Zawarta pomiędzy: Kancelaria Prawna Nowak i Wspólnicy Sp. k., NIP 5252344078, KRS 0000445566",
+                "reprezentowaną przez radcę prawnego: dr hab. Adam Piotrowski",
+                "a Klientem: Vektor Przemysł S.A., ul. Przemysłowa 40, 40-020 Katowice.",
+                "Dotyczy sprawy sądowej o sygn. akt: X GC 901/24.",
+                "Wynagrodzenie godzinowe rozliczane jest na podstawie zestawienia czynności (Netto + 23% VAT).",
+            ]],
+            must_redact=[
+                "Kancelaria Prawna Nowak i Wspólnicy Sp. k.",
+                "5252344078",
+                "0000445566",
+                "Adam Piotrowski",
+                "Vektor Przemysł S.A.",
+                "ul. Przemysłowa 40",
+                "X GC 901/24",
+            ],
+            must_keep=[
+                "UMOWA O ŚWIADCZENIE USŁUG PRAWNYCH",
+                "Wynagrodzenie godzinowe",
+                "23% VAT",
+            ],
+        ),
+        BenchmarkDoc(
+            name="61_en_legal_dispute_bilingual_parties",
+            kind="digital_pdf",
+            pages_lines=[[
+                "ARBITRATION NOTICE",
+                "Section 1. Parties and Counsel",
+                "Claimant: Horizon Manufacturing Ltd., represented by Jonathan Brooks (j.brooks@horizon-law.co.uk).",
+                "Respondent: Baltic Energy Solutions Sp. z o.o., contact phone +48 22 654 32 10.",
+                "Section 2. Relief Sought and Standard Procedural Timetable.",
+                "Governing Law: Arbitration Rules and Limitation of Liability provisions apply.",
+            ]],
+            must_redact=[
+                "Horizon Manufacturing Ltd.",
+                "Jonathan Brooks",
+                "j.brooks@horizon-law.co.uk",
+                "Baltic Energy Solutions Sp. z o.o.",
+                "+48 22 654 32 10",
+            ],
+            must_keep=[
+                "ARBITRATION NOTICE",
+                "Limitation of Liability",
+                "Standard Procedural Timetable",
+            ],
+        ),
+        BenchmarkDoc(
+            name="62_pl_scanned_medical_referral",
+            kind="scanned_pdf",
+            pages_lines=[[
+                "SKIEROWANIE NA BADANIE",
+                "Pacjent: Magdalena Grabowska",
+                "PESEL: 91032204826",
+                "Adres: ul. Kwiatowa 5, 61-881 Poznań",
+                "Zalecenia: Badanie kontrolne oraz pomiar ciśnienia tętniczego.",
+            ]],
+            must_redact=[
+                "Magdalena Grabowska",
+                "91032204826",
+                "ul. Kwiatowa 5",
+            ],
+            must_keep=[
+                "SKIEROWANIE NA BADANIE",
+                "Badanie kontrolne",
+            ],
+        ),
+        BenchmarkDoc(
+            name="63_en_scanned_hr_termination",
+            kind="scanned_png",
+            pages_lines=[[
+                "SEPARATION NOTICE",
+                "Employee Name: Benjamin Hughes",
+                "Personal Email: b.hughes@personal-mail.org",
+                "Mobile: +44 7911 123456",
+                "Standard equipment return instructions are listed in Appendix A.",
+            ]],
+            must_redact=[
+                "Benjamin Hughes",
+                "b.hughes@personal-mail.org",
+                "+44 7911 123456",
+            ],
+            must_keep=[
+                "SEPARATION NOTICE",
+                "Appendix A",
+            ],
+        ),
+        BenchmarkDoc(
+            name="64_pl_scanned_court_summons_rotated",
+            kind="scanned_png",
+            rotate_deg=1.5,
+            pages_lines=[[
+                "WEZWANIE SĄDOWE",
+                "Sygn. akt: II K 315/24",
+                "Świadek: Łukasz Pawłowski",
+                "Telefon: +48 660 777 888",
+                "Pouczenie o kosztach podróży — Załącznik nr 2.",
+            ]],
+            must_redact=[
+                "II K 315/24",
+                "Łukasz Pawłowski",
+                "+48 660 777 888",
+            ],
+            must_keep=[
+                "WEZWANIE",
+                "kosztach",
+            ],
+        ),
+        BenchmarkDoc(
+            name="65_pl_real_estate_lease_scanned",
+            kind="scanned_pdf",
+            pages_lines=[[
+                "UMOWA NAJMU LOKALU",
+                "Wynajmujący: Robert Krawczyk, dowód osobisty ABA 300000",
+                "Najemca: Natalia Dudek, e-mail: natalia.dudek@example.pl",
+                "Przedmiot najmu: lokal przy ul. Ogrodowa 18/4, 90-001 Łódź",
+                "Czynsz miesięczny: 3 200,00 PLN płatny przelewem do 10 dnia miesiąca.",
+            ]],
+            must_redact=[
+                "Robert Krawczyk",
+                "ABA 300000",
+                "Natalia Dudek",
+                "natalia.dudek@example.pl",
+                "ul. Ogrodowa 18/4",
+            ],
+            must_keep=[
+                "UMOWA NAJMU LOKALU",
+                "3 200,00 PLN",
+            ],
+        ),
+        BenchmarkDoc(
+            name="66_en_insurance_claim_multipage",
+            kind="digital_pdf",
+            pages_lines=[
+                [
+                    "INSURANCE CLAIM REPORT",
+                    "Policyholder: Claire Henderson, phone (312) 555-0198, email claire.henderson@demo.net",
+                    "Property Address: 742 Evergreen Terrace, Chicago",
+                    "Section 1. Incident Summary and Standard Policy Coverage.",
+                ],
+                [
+                    "Page 2 of 2 — Claim Assessment Notes",
+                    "Following inspection, Henderson submitted repair estimates from contractors.",
+                    "Deductible and Standard Terms apply per Section 4.",
+                ],
+            ],
+            must_redact=[
+                "Claire Henderson",
+                "(312) 555-0198",
+                "claire.henderson@demo.net",
+                "742 Evergreen Terrace",
+                "Henderson",
+            ],
+            must_keep=[
+                "INSURANCE CLAIM REPORT",
+                "Standard Policy Coverage",
+                "Page 2 of 2",
+            ],
+        ),
+        BenchmarkDoc(
+            name="67_pl_accounting_invoice_dense_table",
+            kind="digital_pdf",
+            pages_lines=[[
+                "FAKTURA VAT nr FV/2026/11/042",
+                "Sprzedawca: Alfa Konsulting Sp. z o.o. | NIP: 5213017228 | REGON: 140182840",
+                "Nabywca: Grzegorz Jankowski | ul. Leśna 3, 20-001 Lublin | tel. 505 404 303",
+                "Lp. | Opis | Ilość | Netto | VAT | Brutto",
+                "1 | Audyt finansowy | 1 | 6 000,00 PLN | 23% | 7 380,00 PLN",
+                "Razem do zapłaty: 7 380,00 PLN. Przelew bankowy w terminie 14 dni.",
+            ]],
+            must_redact=[
+                "Alfa Konsulting Sp. z o.o.",
+                "5213017228",
+                "140182840",
+                "Grzegorz Jankowski",
+                "ul. Leśna 3",
+                "505 404 303",
+            ],
+            must_keep=[
+                "FAKTURA VAT",
+                "Audyt finansowy",
+                "7 380,00 PLN",
+                "Przelew bankowy",
+            ],
+        ),
+        BenchmarkDoc(
+            name="68_en_uk_tenancy_postcode_and_bank",
+            kind="digital_pdf",
+            pages_lines=[[
+                "RESIDENTIAL TENANCY SCHEDULE",
+                "Tenant: Oliver Bennett, email o.bennett@uk-mail.co.uk, phone +44 7700 900123",
+                "Premises: 18 Kensington Road, SW1A 1AA, London",
+                "Landlord Company: Thames Property Holdings Ltd.",
+                "Monthly rent payable via bank transfer; Standard Terms and Maintenance Clauses apply.",
+            ]],
+            must_redact=[
+                "Oliver Bennett",
+                "o.bennett@uk-mail.co.uk",
+                "+44 7700 900123",
+                "18 Kensington Road",
+                "SW1A 1AA",
+                "Thames Property Holdings Ltd.",
+            ],
+            must_keep=[
+                "RESIDENTIAL TENANCY SCHEDULE",
+                "Standard Terms",
+            ],
+        ),
+        BenchmarkDoc(
+            name="69_pl_criminal_appeal_multiple_cases",
+            kind="digital_pdf",
+            pages_lines=[[
+                "APELACJA OBROŃCY",
+                "Sygn. akt: II AKa 144/24 (poprzednio III K 72/23)",
+                "Oskarżony: Dawid Król, PESEL 85071203511",
+                "Obrońca: r.pr. Karolina Wieczorek, kontakt@wieczorek-kancelaria.pl",
+                "Zarzuty naruszenia przepisów postępowania oraz wniosek o zmianę wyroku.",
+            ]],
+            must_redact=[
+                "II AKa 144/24",
+                "III K 72/23",
+                "Dawid Król",
+                "85071203511",
+                "Karolina Wieczorek",
+                "kontakt@wieczorek-kancelaria.pl",
+            ],
+            must_keep=[
+                "APELACJA OBROŃCY",
+                "wniosek o zmianę wyroku",
+            ],
+        ),
+        BenchmarkDoc(
+            name="70_pl_en_mixed_audit_report",
+            kind="digital_pdf",
+            pages_lines=[[
+                "QUARTERLY COMPLIANCE SUMMARY / PODSUMOWANIE KWARTALNE",
+                "Lead Auditor: Sophia Clark (s.clark@global-audit.com, +1-415-555-0182)",
+                "Polish Liaison: Piotr Kowalczyk (+48 601 999 111)",
+                "Reviewed Entity: Vistula Tech Sp. z o.o., KRS 0000654321",
+                "All Backup Schedules, Firewall Rules, and Standard Operating Procedures passed review.",
+                "Uwagi końcowe: Brak zastrzeżeń formalnych. Załącznik nr 1 zawiera zestawienie zbiorcze.",
+            ]],
+            must_redact=[
+                "Sophia Clark",
+                "s.clark@global-audit.com",
+                "+1-415-555-0182",
+                "Piotr Kowalczyk",
+                "+48 601 999 111",
+                "Vistula Tech Sp. z o.o.",
+                "0000654321",
+            ],
+            must_keep=[
+                "QUARTERLY COMPLIANCE SUMMARY",
+                "PODSUMOWANIE KWARTALNE",
+                "Firewall Rules",
+                "Załącznik nr 1",
+            ],
+        ),
     ]
 
 
@@ -1148,7 +1826,7 @@ def run_benchmark() -> tuple[float, float, list[str], list[str]]:
     for r in policy.sentence_rules:
         if r.mode == RuleMatchMode.SEMANTIC:
             r.enabled = True
-            r.threshold = 0.52
+            r.threshold = 0.58
 
     corpus = build_benchmark_corpus()
     tmp = Path(tempfile.mkdtemp(prefix="ocr_bench_"))
@@ -1158,6 +1836,10 @@ def run_benchmark() -> tuple[float, float, list[str], list[str]]:
     caught_must_redact = 0
     total_must_keep = 0
     preserved_must_keep = 0
+    zero_pii_docs = 0
+    zero_pii_clean_docs = 0
+    zero_pii_total_chars = 0
+    zero_pii_kept_chars = 0
     misses: list[str] = []
     false_positives: list[str] = []
 
@@ -1219,18 +1901,27 @@ def run_benchmark() -> tuple[float, float, list[str], list[str]]:
                 ]
                 false_positives.append(f"[{spec.name}] OVER-REDACTED: {keep!r}  <- {culprits}")
 
-        # Also flag any spurious detections on zero-PII doc
-        if not spec.must_redact and analysis.matches:
+        # Also flag any spurious detections on zero-PII doc & compute exact Non-PII character retention
+        if not spec.must_redact:
+            zero_pii_docs += 1
+            raw_len = max(1, len(raw_all.strip()))
+            redacted_len = sum(max(0, m.end_char - m.start_char) for m in analysis.matches if m.approved)
+            zero_pii_total_chars += raw_len
+            zero_pii_kept_chars += max(0, raw_len - redacted_len)
             spurious = [(m.entity_type, m.matched_text) for m in analysis.matches if m.approved]
             if spurious:
                 false_positives.append(f"[{spec.name}] ZERO-PII FALSE POSITIVES: {spurious}")
+            else:
+                zero_pii_clean_docs += 1
 
     recall = (caught_must_redact / total_must_redact * 100.0) if total_must_redact else 100.0
     preservation = (preserved_must_keep / total_must_keep * 100.0) if total_must_keep else 100.0
+    retention = (zero_pii_kept_chars / zero_pii_total_chars * 100.0) if zero_pii_total_chars else 100.0
 
     print(f"\n================ BENCHMARK SUMMARY ({len(corpus)} EN/PL DOCS) ================")
     print(f"Recall (must_redact caught):      {caught_must_redact}/{total_must_redact} ({recall:.1f}%)")
     print(f"Preservation (must_keep intact):  {preserved_must_keep}/{total_must_keep} ({preservation:.1f}%)")
+    print(f"Zero-PII Bait Docs 100% Clean:    {zero_pii_clean_docs}/{zero_pii_docs} (Char retention: {retention:.2f}%)")
     print(f"-------------------------------------------------------------------")
     print(f"MISSES / PARTIAL LEAKS ({len(misses)}):")
     for m in misses:

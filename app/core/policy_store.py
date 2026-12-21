@@ -28,6 +28,7 @@ def load_policy(path: Optional[Path] = None) -> PolicyConfig:
             raw = json.loads(target.read_text(encoding="utf-8"))
             raw_ver = int(raw.get("policy_version", 1)) if isinstance(raw, dict) else 1
             policy = PolicyConfig.model_validate(raw)
+            migrated = False
             if raw_ver < 2:
                 # v2 migration: keep dates visible by default and split out street addresses & UK postcodes
                 ents = [e for e in policy.enabled_pii_entities if e != "DATE_TIME"]
@@ -40,6 +41,16 @@ def load_policy(path: Optional[Path] = None) -> PolicyConfig:
                     ents.append("PL_KRS")
                 policy.enabled_pii_entities = ents
                 policy.policy_version = 2
+                migrated = True
+            if raw_ver < 3:
+                # v3 migration: enable Polish court/prosecutor case numbers (sygnatura sprawy) by default
+                ents = list(policy.enabled_pii_entities)
+                if ("PL_PESEL" in ents or "PL_NIP" in ents) and "PL_CASE_NUMBER" not in ents:
+                    ents.append("PL_CASE_NUMBER")
+                policy.enabled_pii_entities = ents
+                policy.policy_version = 3
+                migrated = True
+            if migrated:
                 try:
                     save_policy(policy, target)
                 except OSError:

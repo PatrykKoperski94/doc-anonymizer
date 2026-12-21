@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -33,6 +34,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.core.encrypted_pack import (
+    InvalidPackPasswordError,
+    build_pack_payload,
+    decrypt_pack,
+    encrypt_pack,
+    get_bundled_pack_path,
+    has_pending_bundled_pack,
+    inspect_pack_header,
+    is_encrypted_pack_file,
+    mark_pack_unlocked,
+    merge_pack_into_policy,
+)
 from app.core.i18n import (
     UiLanguage,
     get_language,
@@ -41,7 +54,11 @@ from app.core.i18n import (
     set_language,
     tr,
 )
-from app.core.logo_matcher import file_to_logo_template, pil_image_to_logo_template
+from app.core.logo_matcher import (
+    file_to_logo_template,
+    pil_image_to_b64_png,
+    pil_image_to_logo_template,
+)
 from app.core.ocr_engine import compute_auto_worker_count, has_directml_support
 from app.core.models import (
     ActionType,
@@ -93,6 +110,7 @@ _PII_SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
             ("PL_REGON", "Numer REGON"),
             ("PL_KRS", "Numer KRS"),
             ("PL_ID_CARD", "Dowód osobisty"),
+            ("PL_CASE_NUMBER", "Sygnatura sprawy / akt"),
             ("PL_POSTAL_CODE", "Kody pocztowe (XX-XXX)"),
         ],
     ),
@@ -316,15 +334,27 @@ class SentenceRulesPage(QWidget):
 
         btn_import = QPushButton(tr("Import..."))
         btn_export = QPushButton(tr("Export..."))
+        btn_export_enc = QPushButton(tr("🔒 Export Pack..."))
+        btn_export_enc.setToolTip(
+            tr("Export all global rules and logo templates into a password-protected .anonpack file")
+        )
         btn_reset = QPushButton(tr("Reset Defaults"))
         btn_import.clicked.connect(self._import_policy)
         btn_export.clicked.connect(self._export_policy)
+        btn_export_enc.clicked.connect(self._export_encrypted_pack)
         btn_reset.clicked.connect(self._reset_defaults)
 
+        self._btn_unlock_bundled = QPushButton(tr("🔓 Unlock Bundled Pack..."))
+        self._btn_unlock_bundled.setObjectName("primaryBtn")
+        self._btn_unlock_bundled.clicked.connect(self._unlock_bundled_pack)
+        self._btn_unlock_bundled.setVisible(has_pending_bundled_pack())
+
         bar.addWidget(btn_add)
+        bar.addWidget(self._btn_unlock_bundled)
         bar.addStretch(1)
         bar.addWidget(btn_import)
         bar.addWidget(btn_export)
+        bar.addWidget(btn_export_enc)
         bar.addWidget(btn_reset)
         lay.addLayout(bar)
 
@@ -466,15 +496,131 @@ class SentenceRulesPage(QWidget):
         self._persist()
 
     def _import_policy(self) -> None:
-        path_str, _ = QFileDialog.getOpenFileName(self, tr("Import Rules File"), "", tr("JSON Files (*.json)"))
+        path_str, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("Import Rules / Encrypted Pack"),
+            "",
+            tr("Rule Packs & JSON (*.anonpack *.json)"),
+        )
         if not path_str:
             return
+        p = Path(path_str)
+        if is_encrypted_pack_file(p):
+            self._unlock_pack_file(p, mark_as_bundled=False)
+            return
         try:
-            loaded = load_policy(Path(path_str))
+            loaded = load_policy(p)
             self.sync_from_policy(loaded)
             self._persist()
         except Exception as exc:
             QMessageBox.critical(self, tr("Import Failed"), tr("Invalid rules file:\n{exc}", exc=exc))
+
+    def _unlock_bundled_pack(self) -> None:
+        pack_path = get_bundled_pack_path()
+        if pack_path is None:
+            self._btn_unlock_bundled.setVisible(False)
+            return
+        if self._unlock_pack_file(pack_path, mark_as_bundled=True):
+            self._btn_unlock_bundled.setVisible(False)
+
+    def _unlock_pack_file(self, pack_path: Path, mark_as_bundled: bool = False) -> bool:
+        try:
+            raw = pack_path.read_bytes()
+            hdr = inspect_pack_header(raw)
+        except Exception as exc:
+            QMessageBox.critical(self, tr("Import Failed"), tr("Invalid rules file:\n{exc}", exc=exc))
+            return False
+
+        pack_name = str(hdr.get("pack_name") or pack_path.name)
+        pwd, ok = QInputDialog.getText(
+            self,
+            tr("Unlock Rule Pack"),
+            tr("Enter the passphrase to unlock \"{name}\":", name=pack_name),
+            echo=QLineEdit.EchoMode.Password,
+        )
+        if not ok or not pwd:
+            return False
+
+        try:
+            payload = decrypt_pack(raw, pwd)
+        except InvalidPackPasswordError:
+            QMessageBox.warning(
+                self,
+                tr("Incorrect Password"),
+                tr("The passphrase is incorrect or the pack file is damaged."),
+            )
+            return False
+        except Exception as exc:
+            QMessageBox.critical(self, tr("Import Failed"), tr("Invalid rules file:\n{exc}", exc=exc))
+            return False
+
+        r_cnt, l_cnt = merge_pack_into_policy(self._policy, payload)
+        if mark_as_bundled:
+            mark_pack_unlocked(pack_path)
+        self.sync_from_policy(self._policy)
+        self._persist()
+        QMessageBox.information(
+            self,
+            tr("Rule Pack Unlocked"),
+            tr(
+                "Unlocked and activated {r} rule(s) and {l} logo template(s) in your local profile.\n"
+                "You won't need to enter this password again.",
+                r=r_cnt,
+                l=l_cnt,
+            ),
+        )
+        return True
+
+    def _export_encrypted_pack(self) -> None:
+        pwd1, ok1 = QInputDialog.getText(
+            self,
+            tr("Set Pack Password"),
+            tr("Enter a strong passphrase (at least 6 characters) to encrypt this rule & logo pack:"),
+            echo=QLineEdit.EchoMode.Password,
+        )
+        if not ok1:
+            return
+        if len(pwd1) < 6:
+            QMessageBox.warning(self, tr("Password Too Short"), tr("Please enter a passphrase of at least 6 characters."))
+            return
+        pwd2, ok2 = QInputDialog.getText(
+            self,
+            tr("Confirm Pack Password"),
+            tr("Re-enter the passphrase to confirm:"),
+            echo=QLineEdit.EchoMode.Password,
+        )
+        if not ok2:
+            return
+        if pwd1 != pwd2:
+            QMessageBox.warning(self, tr("Passwords Do Not Match"), tr("The two passwords did not match. Export cancelled."))
+            return
+
+        path_str, _ = QFileDialog.getSaveFileName(
+            self,
+            tr("Export Encrypted Rule Pack"),
+            "firm_rules.anonpack",
+            tr("Encrypted Rule Pack (*.anonpack)"),
+        )
+        if not path_str:
+            return
+
+        payload = build_pack_payload(
+            sentence_rules=self._policy.sentence_rules,
+            logo_templates=self._policy.logo_templates,
+            allowlist=self._policy.allowlist,
+            enable_auto_letterheads=self._policy.auto_detect_repeating_letterheads,
+        )
+        Path(path_str).write_bytes(encrypt_pack(payload, password=pwd1, pack_name="Protected Rule Pack"))
+        QMessageBox.information(
+            self,
+            tr("Encrypted Pack Saved"),
+            tr(
+                "Saved password-protected pack ({r} rule(s), {l} logo(s)) to:\n{path}",
+                r=len(self._policy.sentence_rules),
+                l=len(self._policy.logo_templates),
+                path=path_str,
+            ),
+        )
 
     def _export_policy(self) -> None:
         path_str, _ = QFileDialog.getSaveFileName(self, tr("Export Rules File"), "rules.json", tr("JSON Files (*.json)"))
@@ -1056,6 +1202,18 @@ class LogoRulesPage(QWidget):
         bar.addStretch(1)
         lay.addLayout(bar)
 
+        self._chk_auto_letterheads = QCheckBox(
+            tr("Automatically detect repeating law-firm letterheads in header/footer")
+        )
+        self._chk_auto_letterheads.setToolTip(
+            tr(
+                "Detects repeating embedded header/footer graphics across multi-page documents "
+                "while preserving court titles and page numbers"
+            )
+        )
+        self._chk_auto_letterheads.toggled.connect(self._on_auto_letterheads_toggled)
+        lay.addWidget(self._chk_auto_letterheads)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
@@ -1068,6 +1226,9 @@ class LogoRulesPage(QWidget):
 
     def sync_from_policy(self, policy: PolicyConfig) -> None:
         self._policy = policy
+        self._chk_auto_letterheads.blockSignals(True)
+        self._chk_auto_letterheads.setChecked(bool(policy.auto_detect_repeating_letterheads))
+        self._chk_auto_letterheads.blockSignals(False)
         self._rebuild_cards()
 
     def _rebuild_cards(self) -> None:
@@ -1123,11 +1284,36 @@ class LogoRulesPage(QWidget):
         info_col.setSpacing(3)
         lbl_name = QLabel(tmpl.name)
         lbl_name.setStyleSheet("font-weight: 600; font-size: 13px;")
-        lbl_meta = QLabel(f"{tmpl.width_px} × {tmpl.height_px} px")
+        n_vars = 1 + len(getattr(tmpl, "variant_images_b64", []) or [])
+        meta_txt = (
+            tr("{w} × {h} px  •  {n} variant(s)", w=tmpl.width_px, h=tmpl.height_px, n=n_vars)
+            if n_vars > 1
+            else f"{tmpl.width_px} × {tmpl.height_px} px"
+        )
+        lbl_meta = QLabel(meta_txt)
         lbl_meta.setObjectName("mutedLabel")
         info_col.addWidget(lbl_name)
         info_col.addWidget(lbl_meta)
         row.addLayout(info_col, 1)
+
+        cmb_zone = QComboBox()
+        for z_lbl, z_val in (
+            (tr("Header & Footer"), "header_footer"),
+            (tr("Header (Top)"), "header"),
+            (tr("Footer (Bottom)"), "footer"),
+            (tr("Full Page"), "full"),
+        ):
+            cmb_zone.addItem(z_lbl, z_val)
+        z_idx = cmb_zone.findData(getattr(tmpl, "zone", "full") or "full")
+        if z_idx >= 0:
+            cmb_zone.setCurrentIndex(z_idx)
+        cmb_zone.setToolTip(
+            tr("Where on the page to look for this logo (header/footer is faster and more accurate)")
+        )
+        cmb_zone.currentIndexChanged.connect(
+            lambda _=0, i=idx, c=cmb_zone: self._change_zone(i, str(c.currentData() or "full"))
+        )
+        row.addWidget(cmb_zone)
 
         cmb_strict = QComboBox()
         for label, val in (
@@ -1143,6 +1329,13 @@ class LogoRulesPage(QWidget):
             lambda _=0, i=idx, c=cmb_strict: self._change_threshold(i, float(c.currentData() or 0.78))
         )
         row.addWidget(cmb_strict)
+
+        btn_var = QPushButton(tr("+ Variant"))
+        btn_var.setToolTip(
+            tr("Add another sample crop (e.g. grayscale scan or footer version) to improve matching")
+        )
+        btn_var.clicked.connect(lambda _=False, i=idx: self._add_logo_variant(i))
+        row.addWidget(btn_var)
 
         btn_del = QPushButton(tr("Remove"))
         btn_del.setObjectName("dangerBtn")
@@ -1214,6 +1407,39 @@ class LogoRulesPage(QWidget):
             self._policy.logo_templates[idx].threshold = threshold
             save_policy(self._policy)
             self.policy_changed.emit(self._policy)
+
+    def _on_auto_letterheads_toggled(self, checked: bool) -> None:
+        self._policy.auto_detect_repeating_letterheads = bool(checked)
+        save_policy(self._policy)
+        self.policy_changed.emit(self._policy)
+
+    def _change_zone(self, idx: int, zone: str) -> None:
+        if 0 <= idx < len(self._policy.logo_templates):
+            self._policy.logo_templates[idx].zone = zone
+            save_policy(self._policy)
+            self.policy_changed.emit(self._policy)
+
+    def _add_logo_variant(self, idx: int) -> None:
+        if not (0 <= idx < len(self._policy.logo_templates)):
+            return
+        path_str, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("Add Logo Variant"),
+            "",
+            tr("Images (*.png *.jpg *.jpeg *.bmp *.webp)"),
+        )
+        if not path_str:
+            return
+        try:
+            with Image.open(path_str) as img:
+                b64, _w, _h = pil_image_to_b64_png(img)
+        except Exception as exc:
+            QMessageBox.warning(self, tr("Invalid Image"), tr("Could not read image:\n{exc}", exc=exc))
+            return
+        self._policy.logo_templates[idx].variant_images_b64.append(b64)
+        save_policy(self._policy)
+        self._rebuild_cards()
+        self.policy_changed.emit(self._policy)
 
     def _delete_logo(self, idx: int) -> None:
         if 0 <= idx < len(self._policy.logo_templates):

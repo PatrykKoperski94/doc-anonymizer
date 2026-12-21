@@ -193,7 +193,14 @@ _COMMON_BOILERPLATE_WORDS: set[str] = {
     "usługi", "towar", "towary", "pozycja", "pozycje", "data", "miejsce", "numer", "nr",
     "seria", "pesel", "nip", "regon", "krs", "iban", "nrb", "konto", "konta", "rachunek",
     "rachunku", "telefon", "tel", "kom", "email", "e-mail", "adres", "kod", "poczta",
-    "klient", "klienta", "pacjent", "pacjenta", "pracownik", "pracownika", "pracodawca",
+    "klient", "klienta", "pacjent", "pacjenta", "pracownik", "pracownika", "pracownikowi",
+    "pracodawca", "pracodawcy", "powód", "powod", "powoda", "powodowi", "pozwany", "pozwanego",
+    "pozwanemu", "wnioskodawca", "wnioskodawcy", "skarżący", "skarzacy", "oskarżony", "oskarzony",
+    "obrońca", "obronca", "pokrzywdzony", "dłużnik", "dluznik", "wierzyciel", "komornik",
+    "prokurator", "sędzia", "sedzia", "referendarz", "kurator", "syndyk", "likwidator",
+    "użytkownik", "uzytkownik", "administrator", "inspektor", "upoważnionej", "upowaznionej",
+    "upoważniony", "upowazniony", "upoważniona", "osoby", "osobie", "osób",
+    "zamieszkania", "korespondencyjny", "doręczeń", "doreczen", "siedziby", "fakturowania",
     "dyrektor", "prezes", "kierownik", "specjalista", "konsultant", "właściciel",
     "notatka", "pismo", "wniosek", "oświadczenie", "oswiadczenie", "decyzja", "wyrok",
     "postanowienie", "pozew", "odpowiedź", "odpowiedz", "regulamin", "polityka",
@@ -237,6 +244,25 @@ _COMMON_BOILERPLATE_WORDS: set[str] = {
     "enrollment", "confirmation", "non-disclosure", "addendum", "provisions", "sample",
     "fictional", "demo", "testing", "prepared", "monday", "tuesday", "wednesday",
     "thursday", "friday", "saturday", "sunday",
+    "license", "licence", "grant", "liability", "limitation", "indemnification", "arbitration",
+    "governing", "law", "force", "majeure", "severability", "counterparts", "intellectual",
+    "property", "deliverables", "milestones", "objectives", "level", "termination", "renewal",
+    "subscription", "freight", "packing", "slip", "instructions", "gateway", "balancer",
+    "firewall", "backup", "disaster", "recovery", "release", "architecture", "specification",
+    "caching", "encryption", "rotation", "onboarding", "authorized", "mailing", "street",
+    "postal", "home", "residential", "dodatkowe", "ogólna", "ogolna", "wstępne", "wstepne",
+}
+
+# Non-name leading nouns that never start a real person's name (stops e.g. 'License Grant', 'Account Baker')
+_NON_PERSON_LEAD_WORDS: set[str] = {
+    "license", "licence", "standard", "annual", "monthly", "quarterly", "unit", "line", "total",
+    "subtotal", "shipping", "payment", "billing", "account", "authorized", "section", "clause",
+    "article", "appendix", "exhibit", "schedule", "purchase", "order", "packing", "service",
+    "system", "network", "backup", "firewall", "disaster", "release", "intellectual", "force",
+    "governing", "limitation", "confidential", "personal", "primary", "backup", "customer",
+    "faktura", "umowa", "załącznik", "zalacznik", "protokół", "protokol", "strona", "podpis",
+    "adres", "numer", "razem", "netto", "brutto", "stawka", "termin", "sposób", "sposob",
+    "osoby", "osoba", "klient", "powód", "powod", "pozwany", "pracownik", "pracownikowi",
 }
 
 _ORG_NOISE_EXACT: set[str] = {
@@ -250,6 +276,9 @@ _ORG_NOISE_EXACT: set[str] = {
     "ministerstwo finansów", "ministerstwo sprawiedliwości", "rzeczpospolita polska", "unia europejska",
     "hardware", "firmware", "software", "server", "database", "network", "system", "platform",
     "module", "version", "panel", "warranty", "maintenance", "operations", "department",
+    "team", "group", "staff", "board", "committee", "division", "center", "centre",
+    "management", "administration", "zespół", "zespol", "dział", "dzial", "wydział",
+    "wydzial", "zarząd", "zarzad", "komisja", "rada",
     "faktura", "faktura vat", "umowa", "umowa zlecenie", "umowa najmu", "załącznik", "zalacznik",
     "strona", "sprzedawca", "nabywca", "wystawca", "odbiorca", "zamawiający", "wykonawca",
     "protokół", "protokol", "protokół odbioru", "uwagi", "podsumowanie", "podpis", "podpis wystawcy",
@@ -313,10 +342,14 @@ def _clean_words(snippet: str) -> list[str]:
 
 def _is_non_person_noise(snippet: str) -> bool:
     """Reject headings, labels, acronyms, numbers, OCR artifacts, and generic nouns falsely tagged as PERSON."""
-    cleaned = re.sub(r"\s+", " ", snippet.strip().strip(".,;:()[]{}\"'"))
-    if not cleaned or len(cleaned) < 3:
+    raw = snippet.strip()
+    if not raw or len(raw) < 3:
         return True
-    if _BAD_PERSON_CHARS_RE.search(cleaned):
+    # Reject template placeholders like '[Your Name]', '<Client Name>', '{Name}' BEFORE stripping brackets
+    if _BAD_PERSON_CHARS_RE.search(raw):
+        return True
+    cleaned = re.sub(r"\s+", " ", raw.strip(".,;:()\"'"))
+    if not cleaned or len(cleaned) < 3:
         return True
     words = _clean_words(cleaned)
     if not words:
@@ -324,12 +357,16 @@ def _is_non_person_noise(snippet: str) -> bool:
     # Pure short uppercase acronym (VAT, PDF, ZUS, KRS, NIP, CEO, USD, PLN)
     if len(words) == 1 and words[0].isupper() and len(words[0]) <= 5:
         return True
-    # Single lowercase word is almost never a standalone person name
-    if len(words) == 1 and words[0].islower():
+    # Single lowercase word OR entirely lowercase phrase is never a valid capitalized person name
+    if not any(w[0].isupper() for w in words):
         return True
     # Reject if every word in the span is a boilerplate / stop word
     low_words = [w.lower() for w in words]
     if all(w in _COMMON_BOILERPLATE_WORDS for w in low_words):
+        return True
+    # Reject multi-word boilerplate headings where a non-name noun precedes a surname-like word
+    # (e.g. 'License Grant', 'Billing Clark', 'Account Baker')
+    if len(low_words) >= 2 and low_words[0] in _NON_PERSON_LEAD_WORDS:
         return True
     # Reject single boilerplate word
     if len(low_words) == 1 and low_words[0] in _COMMON_BOILERPLATE_WORDS:
