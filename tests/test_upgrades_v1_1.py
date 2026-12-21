@@ -190,3 +190,49 @@ def test_encrypted_anonpack_roundtrip_and_unlock_once(tmp_path: Path, monkeypatc
     bundled_txt = bundled.read_text(encoding="utf-8").lower()
     assert "drabik" not in bundled_txt
     assert "energa" not in bundled_txt
+
+
+def test_auto_orientation_detects_90_180_270_rotated_scans(tmp_path: Path) -> None:
+    """Sideways (90°/270°) and upside-down (180°) scanned pages auto-rotate upright and detect all PII."""
+    from PIL import ImageFont
+    from app.core.pipeline import AnonymizerPipeline
+
+    font = None
+    for c in (r"C:\Windows\Fonts\arial.ttf", r"C:\Windows\Fonts\segoeui.ttf"):
+        if Path(c).exists():
+            font = ImageFont.truetype(c, 30)
+            break
+    if font is None:
+        font = ImageFont.load_default()
+
+    upright = Image.new("RGB", (1500, 900), (252, 252, 250))
+    d = ImageDraw.Draw(upright)
+    lines = [
+        "NOTATKA SŁUŻBOWA — TEST ORIENTACJI",
+        "Klient: Magdalena Grabowska, PESEL 91032204826",
+        "E-mail: m.grabowska@doradztwo-demo.pl",
+        "Telefon: +48 512 345 678",
+        "Sygn. akt: II SA/Wa 1842/24",
+    ]
+    y = 90
+    for ln in lines:
+        d.text((80, y), ln, fill=(18, 18, 18), font=font)
+        y += 95
+
+    pipe = AnonymizerPipeline(feedback_store_path=tmp_path / "rl.json")
+    pol = load_default_policy()
+
+    for pil_rot_ccw, expected_cw in ((90, 90), (180, 180), (270, 270)):
+        img_path = tmp_path / f"rotated_{pil_rot_ccw}.png"
+        upright.rotate(pil_rot_ccw, expand=True).save(img_path)
+
+        an = pipe.analyze_document(img_path, pol)
+        pg = an.pages[0]
+        assert pg.rotation == expected_cw, f"Expected cw rotation {expected_cw}, got {pg.rotation}"
+        assert pg.ocr_confidence >= 0.85
+        found_txt = " | ".join(m.matched_text for m in an.matches)
+        assert "Magdalena Grabowska" in found_txt
+        assert "91032204826" in found_txt
+        assert "512 345 678" in found_txt
+        assert "SA/Wa 1842/24" in found_txt
+

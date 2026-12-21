@@ -11,6 +11,7 @@ models/
 output_test/
 tmp_out/
 sample_docs/output_anonymized/
+sample_docs/tough_test_pack/
 sample_docs/*.zip
 *.log
 *.spec

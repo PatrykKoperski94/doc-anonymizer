@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Optional
 
+import cv2
 import numpy as np
 import pymupdf as fitz  # PyMuPDF
 from PIL import Image, ImageSequence
@@ -169,6 +170,188 @@ def _recognize_with_safe_fallback(
         )
 
 
+_VOWELS = frozenset("aeiouyąęóAEIOUYĄĘÓ")
+
+
+def _rotate_rgb_clockwise(rgb_arr: np.ndarray, deg_cw: int) -> np.ndarray:
+    """Rotate an RGB image clockwise by 0, 90, 180, or 270 degrees (matching PyMuPDF rotation)."""
+    rot = int(deg_cw) % 360
+    if rot == 90:
+        return cv2.rotate(rgb_arr, cv2.ROTATE_90_CLOCKWISE)
+    if rot == 180:
+        return cv2.rotate(rgb_arr, cv2.ROTATE_180)
+    if rot == 270:
+        return cv2.rotate(rgb_arr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return rgb_arr
+
+
+def _is_clean_word(txt: str) -> bool:
+    """True for natural EN/PL alphabetic words (all-lower, Title-Case, or ALL-CAPS), False for upside-down gibberish."""
+    stripped = txt.strip(".,;:!?()\"'„”–—-")
+    if len(stripped) < 3:
+        return False
+    if not stripped.isalpha():
+        return False
+    return stripped.islower() or stripped.isupper() or (stripped[0].isupper() and stripped[1:].islower())
+
+
+def _ocr_orientation_stats(words: list[WordSpan], mean_conf: float) -> tuple[float, int, int, float, float]:
+    """Score how readable & upright an OCR result is.
+
+    Returns `(score, horiz_word_count, clean_word_count, horiz_ratio, vowel_ratio)`.
+    Upright EN/PL pages have mostly horizontal boxes, high confidence, clean natural-case words,
+    and natural vowel ratios (~0.25-0.55); sideways or upside-down scans score far lower.
+    """
+    if not words:
+        return 0.0, 0, 0, 0.0, 0.0
+
+    horiz_words = 0
+    clean_words = 0
+    total_chars = 0
+    alpha_chars = 0
+    vowel_chars = 0
+    score = 0.0
+
+    for w in words:
+        bw = max(0.5, w.bbox.x1 - w.bbox.x0)
+        bh = max(0.5, w.bbox.y1 - w.bbox.y0)
+        txt = w.text.strip()
+        if not txt:
+            continue
+        is_horiz = (bw >= bh * 0.82) or (len(txt) <= 2)
+        if is_horiz:
+            horiz_words += 1
+        t_len = len(txt)
+        a_cnt = sum(1 for c in txt if c.isalpha())
+        v_cnt = sum(1 for c in txt if c in _VOWELS)
+        total_chars += t_len
+        alpha_chars += a_cnt
+        vowel_chars += v_cnt
+
+        clean = is_horiz and _is_clean_word(txt)
+        if clean:
+            clean_words += 1
+            score += float(t_len) * 1.4 * (float(w.confidence) ** 2)
+        elif is_horiz and a_cnt >= 2:
+            score += float(t_len) * 0.45 * (float(w.confidence) ** 2)
+        elif is_horiz and t_len >= 2 and any(c.isdigit() for c in txt):
+            score += float(t_len) * 0.35 * (float(w.confidence) ** 2)
+
+    horiz_ratio = horiz_words / float(len(words))
+    vowel_ratio = vowel_chars / float(max(1, alpha_chars))
+    alpha_ratio = alpha_chars / float(max(1, total_chars))
+
+    # Bonus for natural EN/PL vowel density & horizontal layout
+    if 0.18 <= vowel_ratio <= 0.65 and alpha_ratio >= 0.40:
+        score *= 1.15
+    elif alpha_chars >= 6 and vowel_ratio < 0.12:
+        score *= 0.55
+    if horiz_ratio < 0.55:
+        score *= 0.45
+
+    return score, horiz_words, clean_words, horiz_ratio, vowel_ratio
+
+
+def _recognize_with_auto_orientation(
+    ocr_engine: OcrEngine,
+    rgb_arr: np.ndarray,
+    width_pts: float,
+    height_pts: float,
+    force_cpu: bool = False,
+    prefer_gpu_only: bool = False,
+    allow_auto_rotate: bool = True,
+) -> tuple[str, list[WordSpan], float, int, float, float, np.ndarray]:
+    """Run OCR with automatic 0/90/180/270 clockwise orientation correction for sideways/upside-down scans.
+
+    Zero extra overhead on normal upright pages (exits immediately when 0° OCR already looks clean).
+    Returns `(text, words, mean_conf, applied_rot_cw, final_w_pts, final_h_pts, final_rgb)`.
+    """
+    text, words, mean_conf = _recognize_with_safe_fallback(
+        ocr_engine,
+        rgb_arr,
+        width_pts=width_pts,
+        height_pts=height_pts,
+        force_cpu=force_cpu,
+        prefer_gpu_only=prefer_gpu_only,
+    )
+    if not allow_auto_rotate:
+        return text, words, mean_conf, 0, width_pts, height_pts, rgb_arr
+
+    orig_score, horiz_cnt, clean_cnt, horiz_ratio, vowel_ratio = _ocr_orientation_stats(words, mean_conf)
+
+    # Fast path: upright page already produced clean horizontal natural-case words -> 0 ms overhead!
+    if clean_cnt >= 5 and horiz_cnt >= 5 and horiz_ratio >= 0.70 and mean_conf >= 0.84 and vowel_ratio >= 0.22:
+        return text, words, mean_conf, 0, width_pts, height_pts, rgb_arr
+
+    # Skip blank/uniform pages immediately so we never waste cycles rotating empty scans.
+    if float(np.std(rgb_arr[::4, ::4])) < 5.0:
+        return text, words, mean_conf, 0, width_pts, height_pts, rgb_arr
+
+    # Downscale for ultra-fast orientation probing (~40-60 ms per angle).
+    h, w = rgb_arr.shape[:2]
+    max_side = max(h, w)
+    if max_side > 1100:
+        scale = 1100.0 / float(max_side)
+        probe_base = cv2.resize(
+            rgb_arr,
+            (max(32, int(round(w * scale))), max(32, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        probe_base = rgb_arr
+
+    best_rot = 0
+    best_score = orig_score
+
+    # Probe sideways (90°, 270°) first when 0° produced little/vertical text, then 180°.
+    for cand_rot in (90, 270, 180):
+        rot_probe = _rotate_rgb_clockwise(probe_base, cand_rot)
+        cw = height_pts if cand_rot in (90, 270) else width_pts
+        ch = width_pts if cand_rot in (90, 270) else height_pts
+        try:
+            _ct, c_words, c_conf = _recognize_with_safe_fallback(
+                ocr_engine,
+                rot_probe,
+                width_pts=cw,
+                height_pts=ch,
+                force_cpu=force_cpu,
+                prefer_gpu_only=prefer_gpu_only,
+            )
+        except Exception:
+            continue
+        c_score, c_horiz, c_clean, c_hratio, c_vratio = _ocr_orientation_stats(c_words, c_conf)
+        if c_score > best_score:
+            best_score = c_score
+            best_rot = cand_rot
+            # Early exit if this orientation is unmistakably upright and strongly beats 0°!
+            if (
+                c_clean >= 5
+                and c_horiz >= 5
+                and c_hratio >= 0.75
+                and c_conf >= 0.85
+                and c_vratio >= 0.22
+                and c_score >= max(orig_score * 2.2, 35.0)
+            ):
+                break
+
+    # Apply the winning rotation at full resolution only when it clearly improves readability.
+    if best_rot != 0 and best_score > max(orig_score * 1.35, 10.0):
+        rot_full = _rotate_rgb_clockwise(rgb_arr, best_rot)
+        fw = height_pts if best_rot in (90, 270) else width_pts
+        fh = width_pts if best_rot in (90, 270) else height_pts
+        r_text, r_words, r_conf = _recognize_with_safe_fallback(
+            ocr_engine,
+            rot_full,
+            width_pts=fw,
+            height_pts=fh,
+            force_cpu=force_cpu,
+            prefer_gpu_only=prefer_gpu_only,
+        )
+        return r_text, r_words, r_conf, best_rot, fw, fh, rot_full
+
+    return text, words, mean_conf, 0, width_pts, height_pts, rgb_arr
+
+
 def extract_single_page(
     doc: fitz.Document,
     page_idx: int,
@@ -227,22 +410,25 @@ def extract_single_page(
 
         assert rgb_arr is not None
         # OCR runs completely OUTSIDE PYMUPDF_LOCK so other threads can still read/render PDFs!
-        text, words, mean_conf = _recognize_with_safe_fallback(
+        # Auto-detect 90/180/270 orientation when the caller didn't specify a manual extra_rotation.
+        text, words, mean_conf, auto_rot, final_w, final_h, _final_rgb = _recognize_with_auto_orientation(
             ocr_engine,
             rgb_arr,
             width_pts=width_pts,
             height_pts=height_pts,
             force_cpu=force_cpu,
+            allow_auto_rotate=(norm_rot == 0),
         )
+        applied_rot = (norm_rot + auto_rot) % 360
         sentences = split_sentences(text, page_index=page_idx, words=words)
         return PageContent(
             page_index=page_idx,
-            width=width_pts,
-            height=height_pts,
+            width=final_w,
+            height=final_h,
             text=text,
             is_scanned=True,
             ocr_confidence=mean_conf,
-            rotation=norm_rot,
+            rotation=applied_rot,
             error_message=None,
             words=words,
             sentences=sentences,
@@ -340,22 +526,23 @@ def stream_extract_pages(
             try:
                 if cancel_check is not None and cancel_check():
                     continue
-                text, words, mean_conf = _recognize_with_safe_fallback(
+                text, words, mean_conf, auto_rot, final_w, final_h, _final_rgb = _recognize_with_auto_orientation(
                     ocr_engine,
                     img_arr,
                     width_pts=w_pts,
                     height_pts=h_pts,
                     prefer_gpu_only=is_tail,
+                    allow_auto_rotate=True,
                 )
                 sentences = split_sentences(text, page_index=p_idx, words=words)
                 page_obj = PageContent(
                     page_index=p_idx,
-                    width=w_pts,
-                    height=h_pts,
+                    width=final_w,
+                    height=final_h,
                     text=text,
                     is_scanned=True,
                     ocr_confidence=mean_conf,
-                    rotation=0,
+                    rotation=auto_rot,
                     error_message=None,
                     words=words,
                     sentences=sentences,

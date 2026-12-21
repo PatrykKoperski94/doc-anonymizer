@@ -22,6 +22,7 @@ from app.core.ingestion import (
     PYMUPDF_LOCK,
     DocumentNeedsReviewError,
     _build_digital_page_text,
+    _recognize_with_auto_orientation,
     _recognize_with_safe_fallback,
     _render_page_rgb_safe,
     extract_pages,
@@ -426,28 +427,29 @@ class AnonymizerPipeline:
                 try:
                     if _is_cancelled():
                         continue
-                    text, words, mean_conf = _recognize_with_safe_fallback(
+                    text, words, mean_conf, auto_rot, final_w, final_h, final_rgb = _recognize_with_auto_orientation(
                         self.ocr_engine,
                         rgb_arr,
                         width_pts=w_pts,
                         height_pts=h_pts,
                         prefer_gpu_only=is_tail,
+                        allow_auto_rotate=True,
                     )
                     sentences = split_sentences(text, page_index=p_idx, words=words)
                     page_obj = PageContent(
                         page_index=p_idx,
-                        width=w_pts,
-                        height=h_pts,
+                        width=final_w,
+                        height=final_h,
                         text=text,
                         is_scanned=True,
                         ocr_confidence=mean_conf,
-                        rotation=0,
+                        rotation=auto_rot,
                         error_message=None,
                         words=words,
                         sentences=sentences,
                     )
                     if want_logos:
-                        logo_rgb = rgb_arr
+                        logo_rgb = final_rgb
                 except Exception as exc:
                     page_obj = PageContent(
                         page_index=p_idx,
