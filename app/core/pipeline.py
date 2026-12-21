@@ -44,7 +44,7 @@ from app.core.models import (
 )
 from app.core.ocr_engine import OcrEngine
 from app.core.paths import enforce_offline_env, get_models_dir
-from app.core.pii_detector import PiiDetector
+from app.core.pii_detector import PiiDetector, apply_document_coreference
 from app.core.policy_engine import merge_matches
 from app.core.redactor_pdf import redact_document_to_pdf
 from app.core.semantic_matcher import SemanticMatcher
@@ -305,6 +305,12 @@ class AnonymizerPipeline:
         ner_thread.join()
 
         all_matches: list[DetectionMatch] = [*ner_matches, *logo_matches]
+        all_matches = apply_document_coreference(
+            pages,
+            all_matches,
+            policy=policy,
+            suppress_check=self.feedback_learner.is_suppressed,
+        )
         all_matches.sort(key=lambda m: (m.page_index, m.start_char))
         return DocumentAnalysis(input_path=input_path, pages=pages, matches=all_matches)
 
@@ -507,11 +513,17 @@ class AnonymizerPipeline:
                         tr.analysis_done += 1
                         if tr.analysis_done >= tr.total_pages:
                             ordered_pages = [p for p in tr.pages if p is not None]
-                            tr.matches.sort(key=lambda m: (m.page_index, m.start_char))
+                            doc_matches = apply_document_coreference(
+                                ordered_pages,
+                                list(tr.matches),
+                                policy=policy,
+                                suppress_check=self.feedback_learner.is_suppressed,
+                            )
+                            doc_matches.sort(key=lambda m: (m.page_index, m.start_char))
                             finished_analysis = DocumentAnalysis(
                                 input_path=tr.input_path,
                                 pages=ordered_pages,
-                                matches=list(tr.matches),
+                                matches=doc_matches,
                             )
                             finished_res = FileProcessResult(input_path=str(tr.input_path), status="processing")
                             self._populate_result_counts(finished_res, finished_analysis, policy)

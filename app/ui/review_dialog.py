@@ -61,7 +61,13 @@ from app.core.analytics_store import (
 )
 from app.core.exporter_bundle import export_session_to_zip
 from app.core.feedback_store import InferredPattern, infer_generalized_pattern
-from app.core.i18n import tr
+from app.core.i18n import (
+    localize_matched_text,
+    localize_pattern_label,
+    localize_review_reason,
+    localize_rule_name,
+    tr,
+)
 from app.core.ingestion import PYMUPDF_LOCK, open_as_pdf_document
 from app.core.logo_matcher import crop_pdf_box_to_logo_template
 from app.core.models import (
@@ -1929,7 +1935,7 @@ class ReviewStudioDialog(QDialog):
             chk_item.setData(Qt.ItemDataRole.UserRole, m.id)
             self._table.setItem(row_idx, 0, chk_item)
 
-            snippet = (m.matched_text or "(Drawn Box)").replace("\n", " ")
+            snippet = localize_matched_text(m.matched_text).replace("\n", " ")
             if len(snippet) > 65:
                 snippet = snippet[:62] + "..."
             item_txt = QTableWidgetItem(snippet)
@@ -1938,7 +1944,7 @@ class ReviewStudioDialog(QDialog):
                 item_txt.setForeground(QColor("#94a3b8"))
             self._table.setItem(row_idx, 1, item_txt)
 
-            src_item = QTableWidgetItem(m.rule_name)
+            src_item = QTableWidgetItem(localize_rule_name(m.rule_name))
             if m.source in ("learned_rl", "manual"):
                 src_item.setForeground(QColor("#38bdf8"))
             self._table.setItem(row_idx, 2, src_item)
@@ -2188,7 +2194,7 @@ class ReviewStudioDialog(QDialog):
                     end_char=ec,
                     entity_type="MANUAL_SPAN",
                     source="manual",
-                    rule_name=tr("Search Redaction"),
+                    rule_name="Search Redaction",
                     action=ActionType.REDACT_SPAN,
                     score=1.0,
                     bboxes=list(boxes),
@@ -2400,10 +2406,20 @@ class ReviewStudioDialog(QDialog):
                 phrase=trimmed_text,
                 action=ActionType.REDACT_SPAN,
             )
-            self._show_toast(f"Anonymized only \"{trimmed_text[:55]}\" and saved for this session.")
+            self._show_toast(
+                tr(
+                    "Anonymized only \"{snippet}\" and saved for this session.",
+                    snippet=trimmed_text[:55],
+                )
+            )
             self._on_learning_updated()
         else:
-            self._show_toast(f"Anonymized only \"{trimmed_text[:60]}\" (rest kept visible).")
+            self._show_toast(
+                tr(
+                    "Anonymized only \"{snippet}\" (rest kept visible).",
+                    snippet=trimmed_text[:60],
+                )
+            )
 
         self._render_page_and_table()
 
@@ -2440,7 +2456,7 @@ class ReviewStudioDialog(QDialog):
         if created_ids:
             self._selected_match_id = created_ids[0]
         self._stats_for(self._current_row)["split"] += 1
-        self._show_toast(f"Split into {len(created_ids)} individual lines.")
+        self._show_toast(tr("Split into {n} individual lines.", n=len(created_ids)))
         self._render_page_and_table()
 
     def _delete_manual_by_id(self, match_id: str) -> None:
@@ -2486,7 +2502,9 @@ class ReviewStudioDialog(QDialog):
         if snippet:
             if not approved:
                 if scope == "once":
-                    self._show_toast(f"Kept only this highlight visible: \"{snippet[:55]}\".")
+                    self._show_toast(
+                        tr("Kept only this highlight visible: \"{snippet}\".", snippet=snippet[:55])
+                    )
                     self._on_learning_updated()
                 elif scope == "session" and self._session is not None:
                     from app.core.feedback_store import normalize_feedback_key
@@ -2501,7 +2519,11 @@ class ReviewStudioDialog(QDialog):
                                 cand.approved = False
                                 suppressed += 1
                     self._show_toast(
-                        f"Kept \"{snippet[:55]}\" visible across this session ({suppressed + 1} highlight(s))."
+                        tr(
+                            "Kept \"{snippet}\" visible across this session ({n} highlight(s)).",
+                            snippet=snippet[:55],
+                            n=suppressed + 1,
+                        )
                     )
                     self._on_learning_updated()
                 else:
@@ -2517,13 +2539,16 @@ class ReviewStudioDialog(QDialog):
                         getattr(self._pipeline.feedback_learner, "version", 0)
                     )
                     self._show_toast(
-                        f"Remembered for all future sessions: keep \"{snippet[:55]}\" visible."
+                        tr(
+                            "Remembered for all future sessions: keep \"{snippet}\" visible.",
+                            snippet=snippet[:55],
+                        )
                     )
                     self._on_learning_updated()
             else:
                 if m.action == ActionType.FLAG_ONLY:
                     m.action = ActionType.DROP_SENTENCE
-                self._show_toast(f"Will anonymize: \"{snippet[:60]}\".")
+                self._show_toast(tr("Will anonymize: \"{snippet}\".", snippet=snippet[:60]))
                 self._on_learning_updated()
 
         self._render_page_and_table()
@@ -2686,7 +2711,11 @@ class ReviewStudioDialog(QDialog):
                 for r_idx in self._batch_rows:
                     self._applied_rl_version_by_row[r_idx] = cur_ver
                 self._show_toast(
-                    f"Saved for this session: \"{learn_text[:50]}\" (+{added} match(es))."
+                    tr(
+                        "Saved for this session: \"{snippet}\" (+{n} match(es)).",
+                        snippet=learn_text[:50],
+                        n=added,
+                    )
                 )
                 self._on_learning_updated()
             else:
@@ -2703,11 +2732,19 @@ class ReviewStudioDialog(QDialog):
                 )
                 if learned_pat is not None:
                     self._show_toast(
-                        f"Saved reusable pattern: {learned_pat.label} (+{added} match(es))."
+                        tr(
+                            "Saved reusable pattern: {label} (+{n} match(es)).",
+                            label=localize_pattern_label(learned_pat.label),
+                            n=added,
+                        )
                     )
                 else:
                     self._show_toast(
-                        f"Saved for all future sessions: \"{learn_text[:55]}\" (+{added} match(es))."
+                        tr(
+                            "Saved for all future sessions: \"{snippet}\" (+{n} match(es)).",
+                            snippet=learn_text[:55],
+                            n=added,
+                        )
                     )
                 self._on_learning_updated()
         else:
@@ -2970,7 +3007,7 @@ class ReviewStudioDialog(QDialog):
                 tr(
                     "⚠ Page {p} could not be read automatically: {reason}",
                     p=self._current_page + 1,
-                    reason=cur_page.error_message,
+                    reason=localize_review_reason(cur_page.error_message),
                 )
             )
             self._btn_jump_failed.setVisible(len(failed_indices) > 1)
@@ -3184,7 +3221,7 @@ class ReviewStudioDialog(QDialog):
         self._approved_rows.add(self._current_row)
         self._on_file_exported(self._current_row, res)
         self._update_workflow_buttons()
-        self._show_toast(f"Exported this document: {zip_path.name}")
+        self._show_toast(tr("Exported this document: {name}", name=zip_path.name))
 
     def _export_approved_session_zip(self) -> None:
         if self._on_finish_export_zip is None:
@@ -3198,7 +3235,7 @@ class ReviewStudioDialog(QDialog):
                     if 0 <= r_idx < len(self._session.documents):
                         self._results_by_row[r_idx] = self._session.documents[r_idx].result
             self._update_workflow_buttons()
-            self._show_toast(f"Exported all approved documents: {zip_path.name}")
+            self._show_toast(tr("Exported all approved documents: {name}", name=zip_path.name))
 
     def _approve_all_documents(self) -> None:
         """Bulk-approve every document in this session."""
@@ -3210,7 +3247,7 @@ class ReviewStudioDialog(QDialog):
         self._on_learning_updated()
         self._update_workflow_buttons()
         self._render_page_and_table()
-        self._show_toast(f"Approved all {len(self._batch_rows)} document(s) in this session.")
+        self._show_toast(tr("Approved all {n} document(s) in this session.", n=len(self._batch_rows)))
 
     def _toggle_approve_current_doc(self) -> None:
         if self._is_rotating():
@@ -3223,7 +3260,7 @@ class ReviewStudioDialog(QDialog):
             self._on_learning_updated()
             self._update_workflow_buttons()
             self._render_page_and_table()
-            self._show_toast("Marked this document as pending review.")
+            self._show_toast(tr("Marked this document as pending review."))
             return
 
         self._approved_rows.add(self._current_row)
@@ -3238,11 +3275,15 @@ class ReviewStudioDialog(QDialog):
         total = len(self._batch_rows)
         if done >= total:
             self._show_toast(
-                "All documents in this session are approved. Close this window to export the full session ZIP."
+                tr("All documents in this session are approved. Close this window to export the full session ZIP.")
             )
         else:
             self._show_toast(
-                f"Document approved ({done} of {total} reviewed). Pick another document from the left list to continue."
+                tr(
+                    "Document approved ({done} of {total} reviewed). Pick another document from the left list to continue.",
+                    done=done,
+                    total=total,
+                )
             )
 
     # Backwards-compatible alias for unit tests

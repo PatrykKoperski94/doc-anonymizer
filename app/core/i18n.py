@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Literal
 
 from app.core.paths import get_ui_prefs_path
@@ -1000,7 +1001,257 @@ PL_TRANSLATIONS: dict[str, str] = {
         "<span style='color:#38bdf8;'>■ Błękitny</span> — Dodane przez Ciebie / wyuczony wzorzec<br>"
         "<span style='color:#94a3b8;'>□ Szara przerywana</span> — Pozostawione widoczne (nie zostanie ukryte)"
     ),
+    # --- Review Studio Toasts, Rule Names & Statuses ---
+    "Added by You": "Dodane przez Ciebie",
+    "Added Sentence": "Dodane zdanie",
+    "Trimmed Selection": "Przycięte zaznaczenie",
+    "Split Line": "Rozdzielony wiersz",
+    "(Drawn Box)": "(Narysowana ramka)",
+    "(Line Box)": "(Ramka wiersza)",
+    "Learned from your feedback (AI Semantic)": "Zapamiętane z Twoich decyzji (AI)",
+    "Confidential Settlement / Legal Dispute": "Poufna ugoda / spór prawny",
+    "Privileged Legal Advice": "Poufna porada prawna",
+    "Explicitly Marked Confidential": "Oznaczone jako poufne",
+    "Anonymized only \"{snippet}\" and saved for this session.": "Zanonimizowano tylko „{snippet}” i zapisano dla tej sesji.",
+    "Anonymized only \"{snippet}\" (rest kept visible).": "Zanonimizowano tylko „{snippet}” (reszta pozostała widoczna).",
+    "Split into {n} individual lines.": "Podzielono na {n} osobnych wierszy.",
+    "Kept only this highlight visible: \"{snippet}\".": "Pozostawiono widoczne tylko to zaznaczenie: „{snippet}”.",
+    "Kept \"{snippet}\" visible across this session ({n} highlight(s)).": "Pozostawiono „{snippet}” widoczne w całej sesji ({n} zaznaczeń).",
+    "Remembered for all future sessions: keep \"{snippet}\" visible.": "Zapamiętano dla przyszłych sesji: pozostawiaj „{snippet}” widoczne.",
+    "Will anonymize: \"{snippet}\".": "Zostanie ukryte: „{snippet}”.",
+    "Saved for this session: \"{snippet}\" (+{n} match(es)).": "Zapisano dla tej sesji: „{snippet}” (+{n} dopasowań).",
+    "Saved reusable pattern: {label} (+{n} match(es)).": "Zapisano wzorzec wielokrotnego użytku: {label} (+{n} dopasowań).",
+    "Saved for all future sessions: \"{snippet}\" (+{n} match(es)).": "Zapisano dla wszystkich przyszłych sesji: „{snippet}” (+{n} dopasowań).",
+    "Exported this document: {name}": "Wyeksportowano ten dokument: {name}",
+    "Exported all approved documents: {name}": "Wyeksportowano wszystkie zatwierdzone dokumenty: {name}",
+    "Approved all {n} document(s) in this session.": "Zatwierdzono wszystkie dokumenty ({n}) w tej sesji.",
+    "Marked this document as pending review.": "Oznaczono ten dokument jako oczekujący na przegląd.",
+    "All documents in this session are approved. Close this window to export the full session ZIP.": (
+        "Wszystkie dokumenty w tej sesji są zatwierdzone. Zamknij to okno, aby wyeksportować pełne archiwum ZIP."
+    ),
+    "Document approved ({done} of {total} reviewed). Pick another document from the left list to continue.": (
+        "Dokument zatwierdzony ({done} z {total} sprawdzonych). Wybierz kolejny dokument z listy po lewej."
+    ),
 }
+
+
+_ENTITY_LABELS_PL: dict[str, str] = {
+    "PERSON": "Osoba",
+    "ORGANIZATION": "Firma / Organizacja",
+    "PHONE_NUMBER": "Numer telefonu",
+    "EMAIL_ADDRESS": "Adres e-mail",
+    "STREET_ADDRESS": "Adres ulicy",
+    "LOCATION": "Lokalizacja",
+    "DATE_TIME": "Data / Godzina",
+    "IBAN_CODE": "Konto bankowe",
+    "CREDIT_CARD": "Karta płatnicza",
+    "IP_ADDRESS": "Adres IP",
+    "URL": "Link (URL)",
+    "NRP": "Narodowość / Grupa",
+    "MEDICAL_LICENSE": "Nr prawa wyk. zawodu",
+    "PL_PESEL": "PESEL",
+    "PL_NIP": "NIP",
+    "PL_REGON": "REGON",
+    "PL_KRS": "KRS",
+    "PL_ID_CARD": "Dowód osobisty",
+    "US_SSN": "US SSN",
+    "UK_POSTCODE": "Kod pocztowy UK",
+    "UK_NHS": "Numer NHS",
+    "US_PASSPORT": "Paszport USA",
+    "US_DRIVER_LICENSE": "Prawo jazdy USA",
+    "LOGO_MATCH": "Logo",
+    "MANUAL_SPAN": "Dodane ręcznie",
+    "MANUAL_SENTENCE": "Dodane zdanie",
+    "MANUAL_VISUAL": "Narysowana ramka",
+    "LEARNED_TERM": "Zapamiętane słowo",
+    "LEARNED_PATTERN": "Wyuczony wzorzec",
+    "LEARNED_NUMBER_PATTERN": "Wyuczony wzorzec numeru",
+    "LEARNED_ID_PATTERN": "Wyuczony wzorzec kodu",
+    "LEARNED_SEMANTIC": "Zapamiętane zdanie",
+    "USER_RULE": "Własna reguła",
+    "USER_RULE_SEMANTIC": "Własna reguła AI",
+}
+
+_ENTITY_LABELS_EN: dict[str, str] = {
+    "PERSON": "Person",
+    "ORGANIZATION": "Company / Organization",
+    "PHONE_NUMBER": "Phone Number",
+    "EMAIL_ADDRESS": "Email Address",
+    "STREET_ADDRESS": "Street Address",
+    "LOCATION": "Location",
+    "DATE_TIME": "Date / Time",
+    "IBAN_CODE": "Bank Account",
+    "CREDIT_CARD": "Credit Card",
+    "IP_ADDRESS": "IP Address",
+    "URL": "Website Link",
+    "NRP": "Nationality / Group",
+    "MEDICAL_LICENSE": "Medical License",
+    "PL_PESEL": "PESEL",
+    "PL_NIP": "NIP",
+    "PL_REGON": "REGON",
+    "PL_KRS": "KRS",
+    "PL_ID_CARD": "Polish ID Card",
+    "US_SSN": "US SSN",
+    "UK_POSTCODE": "UK Postcode",
+    "UK_NHS": "UK NHS",
+    "US_PASSPORT": "US Passport",
+    "US_DRIVER_LICENSE": "US Driver's License",
+    "LOGO_MATCH": "Logo",
+    "MANUAL_SPAN": "Added by You",
+    "MANUAL_SENTENCE": "Added Sentence",
+    "MANUAL_VISUAL": "Drawn Box",
+    "LEARNED_TERM": "Learned Term",
+    "LEARNED_PATTERN": "Learned Pattern",
+    "LEARNED_NUMBER_PATTERN": "Learned Number Pattern",
+    "LEARNED_ID_PATTERN": "Learned ID Pattern",
+    "LEARNED_SEMANTIC": "Learned Sentence",
+    "USER_RULE": "Custom Rule",
+    "USER_RULE_SEMANTIC": "Custom AI Rule",
+}
+
+_RE_DEFAULT_PII = re.compile(r"^Default PII \(([^)]+)\)$")
+_RE_LEARNED_TERM = re.compile(r"^Learned term \((.+)\)$")
+_RE_LEARNED_PATTERN = re.compile(r"^Learned Pattern:\s*(.+)$")
+_RE_LOCAL_RULE = re.compile(r"^Local:\s*(.+)$")
+_RE_PAT_PHONE = re.compile(r"^Phone / Number pattern \((.+)\)$")
+_RE_PAT_NUM = re.compile(r"^Numeric ID pattern \((.+)\)$")
+_RE_PAT_ID = re.compile(r"^Structured ID pattern \((.+)\)$")
+
+_RE_PAGES_FAILED = re.compile(r"^(\d+) page\(s\) failed \(p\. ([^)]+)\):\s*(.*)$")
+_RE_LOW_OCR = re.compile(r"^Low OCR confidence \((\d+%)\s*<\s*(\d+%)\)$")
+_RE_FLAGGED = re.compile(r"^(\d+) flagged sentence\(s\) awaiting approval$")
+_RE_SRC_NOT_FOUND = re.compile(r"^Source file not found:\s*(.+)$")
+_RE_EMPTY_FILE = re.compile(r"^File is empty \(0 bytes\):\s*(.+)$")
+_RE_UNSUP_FMT = re.compile(r"^Unsupported file format:\s*(.+)$")
+_RE_OPEN_PDF = re.compile(r"^Failed to open PDF:\s*(.+)$")
+_RE_READ_IMG = re.compile(r"^Failed to read image:\s*(.+)$")
+
+
+def localize_entity_type(entity_type: str) -> str:
+    """Return a clean human-friendly entity label in the active UI language."""
+    key = (entity_type or "").strip()
+    if get_language() == "pl":
+        return _ENTITY_LABELS_PL.get(key, key)
+    return _ENTITY_LABELS_EN.get(key, key)
+
+
+def localize_pattern_label(label: str) -> str:
+    """Translate auto-inferred learned pattern labels (e.g. 'Phone / Number pattern (...)') into PL/EN."""
+    raw = (label or "").strip()
+    if get_language() != "pl" or not raw:
+        return raw
+    if raw == "Email address pattern":
+        return "Wzorzec adresu e-mail"
+    m = _RE_PAT_PHONE.match(raw)
+    if m:
+        return f"Wzorzec telefonu / numeru ({m.group(1)})"
+    m = _RE_PAT_NUM.match(raw)
+    if m:
+        return f"Wzorzec identyfikatora liczbowego ({m.group(1)})"
+    m = _RE_PAT_ID.match(raw)
+    if m:
+        return f"Wzorzec kodu / identyfikatora ({m.group(1)})"
+    return raw
+
+
+def _localize_single_rule_name(part: str) -> str:
+    raw = (part or "").strip()
+    if not raw:
+        return raw
+    lang = get_language()
+
+    m = _RE_DEFAULT_PII.match(raw)
+    if m:
+        ent_lbl = localize_entity_type(m.group(1))
+        return f"Dane osobowe ({ent_lbl})" if lang == "pl" else f"Personal Info ({ent_lbl})"
+
+    m = _RE_LEARNED_TERM.match(raw)
+    if m:
+        return f"Zapamiętane słowo ({m.group(1)})" if lang == "pl" else raw
+
+    m = _RE_LEARNED_PATTERN.match(raw)
+    if m:
+        pat_lbl = localize_pattern_label(m.group(1))
+        return f"Wyuczony wzorzec: {pat_lbl}" if lang == "pl" else f"Learned Pattern: {pat_lbl}"
+
+    m = _RE_LOCAL_RULE.match(raw)
+    if m:
+        return f"Sesja: {m.group(1)}" if lang == "pl" else f"Session: {m.group(1)}"
+
+    if raw in PL_TRANSLATIONS:
+        return tr(raw)
+    return raw
+
+
+def localize_rule_name(rule_name: str) -> str:
+    """Translate stored internal rule names (including ' + ' merged names) for UI display.
+
+    Works on BOTH newly scanned detections and previously saved session snapshots!
+    """
+    raw = (rule_name or "").strip()
+    if not raw:
+        return raw
+    if " + " in raw:
+        seen: list[str] = []
+        for piece in raw.split(" + "):
+            loc = _localize_single_rule_name(piece)
+            if loc and loc not in seen:
+                seen.append(loc)
+        return " + ".join(seen)
+    return _localize_single_rule_name(raw)
+
+
+def localize_matched_text(text: str) -> str:
+    """Translate synthetic placeholder text like '(Drawn Box)' or '(Line Box)' for display."""
+    raw = (text or "").strip()
+    if not raw or raw == "(Drawn Box)":
+        return tr("(Drawn Box)")
+    if raw == "(Line Box)":
+        return tr("(Line Box)")
+    return raw
+
+
+def localize_review_reason(reason: str) -> str:
+    """Translate pipeline / ingestion review reasons and error messages into the active UI language."""
+    raw = (reason or "").strip()
+    if not raw or get_language() != "pl":
+        return raw
+
+    if raw == "No text detected on any page (blank or unreadable scan)":
+        return "Nie wykryto tekstu na żadnej stronie (pusty lub nieczytelny skan)"
+    if raw == "PDF is password-protected / encrypted.":
+        return "Plik PDF jest chroniony hasłem / zaszyfrowany."
+    if raw == "PDF contains 0 pages.":
+        return "Plik PDF nie zawiera żadnych stron."
+    if raw == "Image file contains no readable frames.":
+        return "Plik obrazu nie zawiera czytelnych klatek."
+
+    m = _RE_PAGES_FAILED.match(raw)
+    if m:
+        cnt, pages, err = m.group(1), m.group(2), localize_review_reason(m.group(3))
+        return f"Błąd odczytu {cnt} str. (str. {pages}): {err}" if err else f"Błąd odczytu {cnt} str. (str. {pages})"
+    m = _RE_LOW_OCR.match(raw)
+    if m:
+        return f"Niska pewność OCR ({m.group(1)} < {m.group(2)})"
+    m = _RE_FLAGGED.match(raw)
+    if m:
+        return f"Zaznaczone zdania do zatwierdzenia: {m.group(1)}"
+    m = _RE_SRC_NOT_FOUND.match(raw)
+    if m:
+        return f"Nie znaleziono pliku źródłowego: {m.group(1)}"
+    m = _RE_EMPTY_FILE.match(raw)
+    if m:
+        return f"Plik jest pusty (0 bajtów): {m.group(1)}"
+    m = _RE_UNSUP_FMT.match(raw)
+    if m:
+        return f"Nieobsługiwany format pliku: {m.group(1)}"
+    m = _RE_OPEN_PDF.match(raw)
+    if m:
+        return f"Nie udało się otworzyć pliku PDF: {m.group(1)}"
+    m = _RE_READ_IMG.match(raw)
+    if m:
+        return f"Nie udało się odczytać obrazu: {m.group(1)}"
+    return raw
 
 
 def tr(text: str, **kwargs) -> str:

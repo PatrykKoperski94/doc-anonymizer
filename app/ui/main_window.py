@@ -58,7 +58,7 @@ from app.core.crash_reporter import (
     record_breadcrumb,
 )
 from app.core.exporter_bundle import export_session_to_zip
-from app.core.i18n import tr
+from app.core.i18n import localize_review_reason, localize_rule_name, tr
 from app.core.logo_matcher import file_to_logo_template, pil_image_to_logo_template
 from app.core.models import FileProcessResult, LogoTemplate, PolicyConfig, SentenceRule
 from app.core.paths import get_assets_dir
@@ -1220,7 +1220,7 @@ class MainWindow(QMainWindow):
         info = QVBoxLayout()
         info.setSpacing(4)
         top = QHBoxLayout()
-        lbl_name = QLabel(rule.name)
+        lbl_name = QLabel(localize_rule_name(rule.name))
         lbl_name.setObjectName("cardTitle")
         p_mode = QLabel(tr(_FRIENDLY_MODE_LABELS.get(rule.mode, rule.mode.value)))
         p_mode.setObjectName("scopeBadgeLocal")
@@ -1499,6 +1499,7 @@ class MainWindow(QMainWindow):
     def _update_row_display(self, row: int, res: FileProcessResult) -> None:
         label_map = {
             "queued": tr("Not Scanned"),
+            "processing": tr("Scanning..."),
             "ready_for_review": tr("Ready to Review"),
             "approved": tr("Approved"),
             "redacted": tr("Approved"),
@@ -1521,9 +1522,9 @@ class MainWindow(QMainWindow):
         self._table.setItem(row, 4, QTableWidgetItem(str(res.dropped_sentences_count) if res.page_count else "—"))
 
         notes = (
-            "; ".join(res.review_reasons)
+            "; ".join(localize_review_reason(r) for r in res.review_reasons)
             if res.review_reasons
-            else (res.error_message or ("OK" if res.page_count else "—"))
+            else (localize_review_reason(res.error_message) if res.error_message else ("OK" if res.page_count else "—"))
         )
         notes_item = QTableWidgetItem(notes)
         if res.error_message or res.review_reasons:
@@ -1697,13 +1698,16 @@ class MainWindow(QMainWindow):
         fname = Path(sdoc.input_path).name
         details: list[str] = []
         if sdoc.result.error_message:
-            details.append(sdoc.result.error_message)
+            details.append(localize_review_reason(sdoc.result.error_message))
         for reason in sdoc.result.review_reasons:
-            if reason not in details:
-                details.append(reason)
+            loc_reason = localize_review_reason(reason)
+            if loc_reason not in details:
+                details.append(loc_reason)
         for p in sdoc.pages:
             if p.error_message:
-                details.append(tr("Page {p}: {msg}", p=p.page_index + 1, msg=p.error_message))
+                details.append(
+                    tr("Page {p}: {msg}", p=p.page_index + 1, msg=localize_review_reason(p.error_message))
+                )
         body = "\n".join(f"• {d}" for d in details) if details else tr("No detailed error message recorded.")
 
         msg = QMessageBox(self)

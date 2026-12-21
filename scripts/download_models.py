@@ -20,6 +20,7 @@ MODELS_DIR = ROOT / "models"
 SPACY_DIR = MODELS_DIR / "spacy"
 OCR_DIR = MODELS_DIR / "ocr"
 EMBED_DIR = MODELS_DIR / "embeddings"
+GLINER_DIR = MODELS_DIR / "gliner"
 
 SPACY_MODELS = [
     "en_core_web_md",
@@ -27,6 +28,7 @@ SPACY_MODELS = [
 ]
 
 EMBEDDING_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+GLINER_REPO = "blinzl/gliner_multi_pii-v1-q8w"
 
 
 def download_spacy_models() -> None:
@@ -116,6 +118,27 @@ def download_embedding_model() -> None:
     print(f"[embeddings] Ready (dim={len(vec)}) in {EMBED_DIR}")
 
 
+def download_gliner_model() -> None:
+    """Download weight-only 8-bit quantized multilingual PII GLiNER ONNX model (Apache-2.0, zero PyTorch)."""
+    GLINER_DIR.mkdir(parents=True, exist_ok=True)
+    files = [
+        ("onnx/model_q8w.onnx", "model_q8w.onnx"),
+        ("onnx/model_q8w.onnx_data", "model_q8w.onnx_data"),
+        ("tokenizer.json", "tokenizer.json"),
+        ("gliner_config.json", "gliner_config.json"),
+        ("tokenizer_config.json", "tokenizer_config.json"),
+        ("added_tokens.json", "added_tokens.json"),
+    ]
+    for src_name, dst_name in files:
+        out = GLINER_DIR / dst_name
+        if out.exists():
+            continue
+        print(f"[gliner] Downloading {GLINER_REPO}/{src_name}...")
+        dl = hf_hub_download(repo_id=GLINER_REPO, filename=src_name)
+        shutil.copy2(dl, out)
+    print(f"[gliner] Ready in {GLINER_DIR}")
+
+
 def write_sha256_manifest() -> None:
     """Compute SHA-256 hashes of all vendored model files for offline integrity checks."""
     manifest: dict[str, str] = {}
@@ -139,6 +162,7 @@ def main() -> None:
     download_spacy_models()
     download_ocr_models()
     download_embedding_model()
+    download_gliner_model()
     write_sha256_manifest()
     print("\nAll offline EN/PL models vendored and verified successfully.")
 

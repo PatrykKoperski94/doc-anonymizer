@@ -33,7 +33,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.core.i18n import UiLanguage, get_language, set_language, tr
+from app.core.i18n import (
+    UiLanguage,
+    get_language,
+    localize_pattern_label,
+    localize_rule_name,
+    set_language,
+    tr,
+)
 from app.core.logo_matcher import file_to_logo_template, pil_image_to_logo_template
 from app.core.ocr_engine import compute_auto_worker_count, has_directml_support
 from app.core.models import (
@@ -386,7 +393,7 @@ class SentenceRulesPage(QWidget):
         info.setSpacing(4)
 
         title_row = QHBoxLayout()
-        lbl_name = QLabel(rule.name)
+        lbl_name = QLabel(localize_rule_name(rule.name))
         lbl_name.setObjectName("cardTitle")
         title_row.addWidget(lbl_name)
 
@@ -599,7 +606,7 @@ class LearnedMemoryPage(QWidget):
                     self._make_pref_card(
                         badge,
                         b_obj,
-                        pat.label,
+                        localize_pattern_label(pat.label),
                         tr(
                             "Format: {shape}   •   Learned from example: \"{ex}\"",
                             shape=pat.human_shape,
@@ -760,7 +767,7 @@ class PlaygroundPage(QWidget):
                 self._hits_table.insertRow(idx)
                 snippet = sample[m.start_char : m.end_char].replace("\n", " ")
                 self._hits_table.setItem(idx, 0, QTableWidgetItem(snippet))
-                self._hits_table.setItem(idx, 1, QTableWidgetItem(m.rule_name))
+                self._hits_table.setItem(idx, 1, QTableWidgetItem(localize_rule_name(m.rule_name)))
                 self._hits_table.setItem(
                     idx,
                     2,
