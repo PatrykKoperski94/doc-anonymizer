@@ -1100,6 +1100,9 @@ PL_TRANSLATIONS: dict[str, str] = {
     "⬇ Drag more documents or folders directly onto the list above  •  PDF, PNG, JPG, TIFF": (
         "⬇ Upuść kolejne dokumenty lub foldery bezpośrednio na listę powyżej  •  PDF, PNG, JPG, TIFF"
     ),
+    "⬇ Drag & drop files or folders directly onto the table": (
+        "⬇ Przeciągnij i upuść pliki lub foldery bezpośrednio na tabelę"
+    ),
     "+ Add Documents": "+ Dodaj dokumenty",
 }
 

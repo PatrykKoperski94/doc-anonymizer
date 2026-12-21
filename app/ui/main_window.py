@@ -258,29 +258,19 @@ class DocumentDropTable(QTableWidget):
         event.ignore()
 
 
-class CompactDropHintBar(QFrame):
-    """Subtle integrated drop-hint strip shown beneath the populated documents table."""
+class _TableTopBar(QWidget):
+    """Minimal 1-line bar above the populated Documents table (plain hint + '+ Add Documents' button)."""
 
-    files_dropped = Signal(list)
     browse_files_requested = Signal()
     browse_folder_requested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setObjectName("dropHintBar")
-        self.setAcceptDrops(True)
-        self.setStyleSheet(
-            "QFrame#dropHintBar {"
-            "  background-color: #0d1526;"
-            "  border: 1px dashed #24344f;"
-            "  border-radius: 8px;"
-            "}"
-        )
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 6, 10, 6)
+        lay.setContentsMargins(2, 0, 2, 0)
         lay.setSpacing(10)
 
-        lbl = QLabel(tr("⬇ Drag more documents or folders directly onto the list above  •  PDF, PNG, JPG, TIFF"))
+        lbl = QLabel(tr("⬇ Drag & drop files or folders directly onto the table"))
         lbl.setObjectName("mutedLabel")
         lbl.setStyleSheet("font-size: 12px;")
         lay.addWidget(lbl, 1)
@@ -301,35 +291,6 @@ class CompactDropHintBar(QFrame):
             self.browse_files_requested.emit()
         elif chosen == act_folder:
             self.browse_folder_requested.emit()
-
-    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-            self.setStyleSheet(
-                "QFrame#dropHintBar {"
-                "  background-color: rgba(37, 99, 235, 0.16);"
-                "  border: 1.5px dashed #60a5fa;"
-                "  border-radius: 8px;"
-                "}"
-            )
-        else:
-            event.ignore()
-
-    def dragLeaveEvent(self, event) -> None:  # type: ignore[override]
-        self.setStyleSheet(
-            "QFrame#dropHintBar {"
-            "  background-color: #0d1526;"
-            "  border: 1px dashed #24344f;"
-            "  border-radius: 8px;"
-            "}"
-        )
-
-    def dropEvent(self, event: QDropEvent) -> None:  # type: ignore[override]
-        self.dragLeaveEvent(event)
-        paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
-        if paths:
-            event.acceptProposedAction()
-            self.files_dropped.emit(paths)
 
 
 _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
@@ -918,27 +879,10 @@ class MainWindow(QMainWindow):
     def _build_session_workspace(self) -> QWidget:
         workspace = QWidget()
         ws_lay = QVBoxLayout(workspace)
-        ws_lay.setContentsMargins(20, 16, 20, 14)
-        ws_lay.setSpacing(12)
+        ws_lay.setContentsMargins(18, 12, 18, 12)
+        ws_lay.setSpacing(10)
 
-        # Clean Session Header with adaptive auto-sizing session name field
-        hdr_row = QHBoxLayout()
-        lbl_s = QLabel(tr("Session:"))
-        lbl_s.setObjectName("mutedLabel")
-        self._txt_sess_name = QLineEdit()
-        self._txt_sess_name.setMinimumWidth(220)
-        self._txt_sess_name.setMaximumWidth(580)
-        self._txt_sess_name.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        self._txt_sess_name.setStyleSheet("font-size: 14px; font-weight: 600;")
-        self._txt_sess_name.textChanged.connect(self._adjust_session_name_width)
-        self._txt_sess_name.editingFinished.connect(self._on_session_name_edited)
-
-        hdr_row.addWidget(lbl_s)
-        hdr_row.addWidget(self._txt_sess_name)
-        hdr_row.addStretch(1)
-        ws_lay.addLayout(hdr_row)
-
-        # Tabs: Documents | Session Rules (This Session Only)
+        # Tabs sit cleanly right at the top (no wasted Session header row above!)
         self._session_tabs = QTabWidget()
         self._session_tabs.addTab(self._build_files_tab(), tr("Documents"))
         self._session_tabs.addTab(self._build_session_rules_tab(), tr("Rules for This Session"))
@@ -948,8 +892,15 @@ class MainWindow(QMainWindow):
     def _build_files_tab(self) -> QWidget:
         tab = QWidget()
         lay = QVBoxLayout(tab)
-        lay.setContentsMargins(14, 14, 14, 14)
-        lay.setSpacing(12)
+        lay.setContentsMargins(14, 10, 14, 12)
+        lay.setSpacing(10)
+
+        # Clean 1-line bar right above the table (plain hint + '+ Add Documents', shown once >= 1 doc)
+        self._table_top_bar = _TableTopBar()
+        self._table_top_bar.browse_files_requested.connect(self._browse_files)
+        self._table_top_bar.browse_folder_requested.connect(self._browse_folder)
+        self._table_top_bar.setVisible(False)
+        lay.addWidget(self._table_top_bar)
 
         # Spacious Documents Inventory Table with integrated drag-and-drop & empty-state drop card
         self._table = DocumentDropTable(0, 7)
@@ -982,23 +933,25 @@ class MainWindow(QMainWindow):
         self._table.customContextMenuRequested.connect(self._on_files_table_context_menu)
         lay.addWidget(self._table, 1)
 
-        # Subtle integrated hint strip below the table (visible once >= 1 document is present)
-        self._drop_hint_bar = CompactDropHintBar()
-        self._drop_hint_bar.files_dropped.connect(self._add_paths)
-        self._drop_hint_bar.browse_files_requested.connect(self._browse_files)
-        self._drop_hint_bar.browse_folder_requested.connect(self._browse_folder)
-        self._drop_hint_bar.setVisible(False)
-        lay.addWidget(self._drop_hint_bar)
-
-        # Minimal, uncluttered Bottom Action Bar (elided status + centered progress never stretches window!)
+        # Uncluttered Bottom Action Bar: Session name on the left, live progress in the middle, action buttons on the right
         bot = QHBoxLayout()
         bot.setSpacing(10)
+
+        lbl_s = QLabel(tr("Session:"))
+        lbl_s.setObjectName("mutedLabel")
+        self._txt_sess_name = QLineEdit()
+        self._txt_sess_name.setMinimumWidth(160)
+        self._txt_sess_name.setMaximumWidth(360)
+        self._txt_sess_name.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self._txt_sess_name.setStyleSheet("font-size: 13px; font-weight: 600;")
+        self._txt_sess_name.textChanged.connect(self._adjust_session_name_width)
+        self._txt_sess_name.editingFinished.connect(self._on_session_name_edited)
 
         self._inline_scan_box = QWidget()
         self._inline_scan_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._inline_scan_box.setMinimumWidth(0)
         scan_box_lay = QHBoxLayout(self._inline_scan_box)
-        scan_box_lay.setContentsMargins(0, 0, 0, 0)
+        scan_box_lay.setContentsMargins(6, 0, 0, 0)
         scan_box_lay.setSpacing(10)
 
         self._lbl_scan_status = QLabel("")
@@ -1012,7 +965,7 @@ class MainWindow(QMainWindow):
         self._progress.setRange(0, 1000)
         self._progress.setValue(0)
         self._progress.setTextVisible(False)
-        self._progress.setFixedWidth(170)
+        self._progress.setFixedWidth(160)
         self._progress.setFixedHeight(10)
         self._progress.setVisible(False)
 
@@ -1031,6 +984,8 @@ class MainWindow(QMainWindow):
         self._btn_export_zip.setObjectName("successBtn")
         self._btn_export_zip.clicked.connect(self._export_session_zip)
 
+        bot.addWidget(lbl_s, 0, Qt.AlignmentFlag.AlignVCenter)
+        bot.addWidget(self._txt_sess_name, 0, Qt.AlignmentFlag.AlignVCenter)
         bot.addWidget(self._inline_scan_box, 1, Qt.AlignmentFlag.AlignVCenter)
         bot.addWidget(self._btn_cancel, 0, Qt.AlignmentFlag.AlignVCenter)
         bot.addWidget(self._btn_scan_review, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1316,8 +1271,8 @@ class MainWindow(QMainWindow):
 
     def _adjust_session_name_width(self) -> None:
         fm = QFontMetrics(self._txt_sess_name.font())
-        text_w = fm.horizontalAdvance(self._txt_sess_name.text() or "Session") + 42
-        self._txt_sess_name.setFixedWidth(max(220, min(580, text_w)))
+        text_w = fm.horizontalAdvance(self._txt_sess_name.text() or "Session") + 36
+        self._txt_sess_name.setFixedWidth(max(160, min(320, text_w)))
 
     def _sync_workspace_from_session(self, session: SessionData) -> None:
         self._txt_sess_name.blockSignals(True)
@@ -1721,7 +1676,7 @@ class MainWindow(QMainWindow):
         self._table.setRowCount(0)
         if self._active_session is None:
             self._table.update_overlays()
-            self._drop_hint_bar.setVisible(False)
+            self._table_top_bar.setVisible(False)
             return
         is_running_this = self._is_session_running(self._active_session.id)
         spinner = _SPINNER_FRAMES[self._spinner_idx % len(_SPINNER_FRAMES)]
@@ -1734,7 +1689,7 @@ class MainWindow(QMainWindow):
                 st_item.setForeground(QColor("#93c5fd"))
                 self._table.setItem(row, 1, st_item)
         self._table.update_overlays()
-        self._drop_hint_bar.setVisible(self._table.rowCount() > 0)
+        self._table_top_bar.setVisible(self._table.rowCount() > 0)
 
     def _update_row_display(self, row: int, res: FileProcessResult) -> None:
         label_map = {
