@@ -89,7 +89,12 @@ from app.core.policy_store import save_policy
 from app.core.sentence_splitter import collect_bboxes_for_span
 from app.core.session_store import SessionData, add_local_phrase_rule
 from app.ui.theme import enable_dialog_maximize, style_clean_table
-from app.ui.titlebar import CustomTitleBar, apply_win11_frameless_polish, make_frameless_window
+from app.ui.titlebar import (
+    CustomTitleBar,
+    apply_win11_frameless_polish,
+    handle_win32_frameless_native_event,
+    make_frameless_window,
+)
 
 
 class ApplyKeepScopeDialog(QDialog):
@@ -1272,6 +1277,17 @@ class ReviewStudioDialog(QDialog):
     @property
     def _current_analysis(self) -> DocumentAnalysis:
         return self._analyses_by_row[self._current_row]
+
+    def nativeEvent(self, eventType, message):  # type: ignore[override]
+        handled = handle_win32_frameless_native_event(
+            self,
+            getattr(self, "_title_bar", None),
+            eventType,
+            message,
+        )
+        if handled is not None:
+            return handled
+        return super().nativeEvent(eventType, message)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)

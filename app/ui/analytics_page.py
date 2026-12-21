@@ -36,7 +36,12 @@ from app.core.analytics_store import (
 )
 from app.core.i18n import get_language, tr
 from app.ui.theme import style_clean_table
-from app.ui.titlebar import CustomTitleBar, apply_win11_frameless_polish, make_frameless_window
+from app.ui.titlebar import (
+    CustomTitleBar,
+    apply_win11_frameless_polish,
+    handle_win32_frameless_native_event,
+    make_frameless_window,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -342,6 +347,17 @@ class AdvancedAnalyticsDialog(QDialog):
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
         apply_win11_frameless_polish(self)
+
+    def nativeEvent(self, eventType, message):  # type: ignore[override]
+        handled = handle_win32_frameless_native_event(
+            self,
+            getattr(self, "_title_bar", None),
+            eventType,
+            message,
+        )
+        if handled is not None:
+            return handled
+        return super().nativeEvent(eventType, message)
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)

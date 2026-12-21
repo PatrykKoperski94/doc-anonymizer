@@ -96,7 +96,12 @@ from app.ui.review_dialog import ReviewStudioDialog
 from app.ui.rules_tab import RuleEditorDialog
 from app.ui.session_browser import SessionBrowserPage, WelcomePage
 from app.ui.theme import enable_dialog_maximize, style_clean_table
-from app.ui.titlebar import CustomTitleBar, apply_win11_frameless_polish, make_frameless_window
+from app.ui.titlebar import (
+    CustomTitleBar,
+    apply_win11_frameless_polish,
+    handle_win32_frameless_native_event,
+    make_frameless_window,
+)
 
 
 class DropZoneFrame(QFrame):
@@ -561,6 +566,17 @@ class MainWindow(QMainWindow):
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
         apply_win11_frameless_polish(self)
+
+    def nativeEvent(self, eventType, message):  # type: ignore[override]
+        handled = handle_win32_frameless_native_event(
+            self,
+            getattr(self, "_title_bar", None),
+            eventType,
+            message,
+        )
+        if handled is not None:
+            return handled
+        return super().nativeEvent(eventType, message)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._heartbeat_timer.stop()

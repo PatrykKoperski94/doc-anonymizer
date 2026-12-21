@@ -43,6 +43,15 @@ _OPENCL_LOCK = threading.Lock()
 _HEADER_FRAC = 0.22
 _FOOTER_FRAC = 0.22
 
+# IMPORTANT: Never mix OpenCV OpenCL (cv2.UMat) with ONNX Runtime DirectML (DX12) in the same
+# process on Windows Intel integrated GPUs — Intel's driver can deadlock on cross-API GPU fences
+# (0% CPU, 0% GPU forever). CPU AVX2 cv2.matchTemplate on 150-DPI header/footer strips runs in
+# ~2-4 ms with zero driver contention!
+try:
+    cv2.ocl.setUseOpenCL(False)
+except Exception:
+    pass
+
 _SAFE_HEADER_FOOTER_RE = re.compile(
     r"(?i)(?:sąd\s+(?:rejonowy|okręgowy|apelacyjny|najwyższy|administracyjny)|"
     r"wojewódzki\s+sąd|naczelny\s+sąd|trybunał|prokuratura|"
@@ -284,23 +293,11 @@ class LogoMatcher:
             self._opencl_failed = False
 
     def _can_use_opencl(self) -> bool:
-        if not self._use_gpu or self._opencl_failed:
-            return False
-        try:
-            return bool(cv2.ocl.haveOpenCL() and cv2.ocl.useOpenCL())
-        except Exception:
-            self._opencl_failed = True
-            return False
+        # OpenCL is intentionally kept off to prevent Windows Intel iGPU DirectML + OpenCL deadlocks.
+        return False
 
     def _match_template_fast(self, page_img: np.ndarray, scaled_tmpl: np.ndarray) -> np.ndarray:
-        """Run TM_CCOEFF_NORMED on OpenCL GPU (cv2.UMat) when enabled, serialized for Windows iGPU driver safety."""
-        if self._can_use_opencl():
-            try:
-                with _OPENCL_LOCK:
-                    res_u = cv2.matchTemplate(cv2.UMat(page_img), cv2.UMat(scaled_tmpl), cv2.TM_CCOEFF_NORMED)
-                    return res_u.get()
-            except Exception:
-                self._opencl_failed = True
+        """Run fast AVX2 CPU TM_CCOEFF_NORMED without contending with DirectML GPU OCR."""
         return cv2.matchTemplate(page_img, scaled_tmpl, cv2.TM_CCOEFF_NORMED)
 
     def _run_pyramid_correlation(
@@ -475,6 +472,9 @@ class LogoMatcher:
             sub_bgr = page_bgr[y_off:y_end, :]
             sub_gray = page_gray[y_off:y_end, :]
             if sub_gray.shape[0] < 16 or sub_gray.shape[1] < 16:
+                continue
+            # Fast-skip blank/empty header or footer margins (0 ms wasted!)
+            if float(np.std(sub_gray[::2, ::2])) < 5.0:
                 continue
 
             # Signal 1: Fast color/grayscale pyramid correlation
@@ -717,21 +717,47 @@ class LogoMatcher:
         page_info: PageContent,
         decoded: list[tuple[LogoTemplate, np.ndarray]],
     ) -> list[DetectionMatch]:
-        page_bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        # Normalize 200/300 DPI scanned pages down to MATCH_DPI (~1240px wide) so visual matching
+        # runs at full speed (~2-4x faster on scans) with identical coordinate mapping.
+        h0, w0 = rgb.shape[:2]
+        target_w = int(round(max(1.0, page_info.width) * (self.dpi / 72.0)))
+        if w0 > max(target_w + 80, 1320):
+            scale_down = float(target_w) / float(w0)
+            rgb_work = cv2.resize(
+                rgb,
+                (max(32, target_w), max(32, int(round(h0 * scale_down)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            rgb_work = rgb
+
+        page_bgr = cv2.cvtColor(rgb_work, cv2.COLOR_RGB2BGR)
         page_gray = cv2.cvtColor(page_bgr, cv2.COLOR_BGR2GRAY)
 
-        h, w = rgb.shape[:2]
+        h, w = rgb_work.shape[:2]
         scale_x = page_info.width / float(max(1, w))
         scale_y = page_info.height / float(max(1, h))
 
         matches: list[DetectionMatch] = []
         for tmpl, primary_bgr in decoded:
             zone = getattr(tmpl, "zone", "full") or "full"
-            variants = [primary_bgr]
+            # Deduplicate near-identical grayscale copies of color variants (Signal 1/2 already handle B&W!)
+            variants: list[np.ndarray] = [primary_bgr]
+            seen_hashes: list[tuple[tuple[int, int], np.ndarray]] = [
+                (primary_bgr.shape[:2], _compute_dhash(cv2.cvtColor(primary_bgr, cv2.COLOR_BGR2GRAY)))
+            ]
             for vb64 in getattr(tmpl, "variant_images_b64", []) or []:
                 vbgr = _decode_b64_to_bgr(vb64)
-                if vbgr is not None:
+                if vbgr is None:
+                    continue
+                vh = _compute_dhash(cv2.cvtColor(vbgr, cv2.COLOR_BGR2GRAY))
+                is_dup = any(
+                    sh == vbgr.shape[:2] and _dhash_similarity(old_h, vh) >= 0.94
+                    for sh, old_h in seen_hashes
+                )
+                if not is_dup:
                     variants.append(vbgr)
+                    seen_hashes.append((vbgr.shape[:2], vh))
 
             raw_hits: list[tuple[float, int, int, int, int]] = []
             for vbgr in variants:

@@ -31,7 +31,12 @@ from app.ui.pages_settings import (
     PlaygroundPage,
     SentenceRulesPage,
 )
-from app.ui.titlebar import CustomTitleBar, apply_win11_frameless_polish, make_frameless_window
+from app.ui.titlebar import (
+    CustomTitleBar,
+    apply_win11_frameless_polish,
+    handle_win32_frameless_native_event,
+    make_frameless_window,
+)
 
 
 class GlobalSettingsDialog(QDialog):
@@ -70,6 +75,17 @@ class GlobalSettingsDialog(QDialog):
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
         apply_win11_frameless_polish(self)
+
+    def nativeEvent(self, eventType, message):  # type: ignore[override]
+        handled = handle_win32_frameless_native_event(
+            self,
+            getattr(self, "_title_bar", None),
+            eventType,
+            message,
+        )
+        if handled is not None:
+            return handled
+        return super().nativeEvent(eventType, message)
 
     def _build_ui(self, initial_tab: int = 0) -> None:
         if self._content_host is not None:

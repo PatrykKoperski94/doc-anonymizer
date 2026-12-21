@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
+import os
 import sys
 from typing import Optional
 
@@ -21,13 +23,104 @@ from app.core.i18n import tr
 from app.core.paths import get_assets_dir
 
 
+class _MARGINS(ctypes.Structure):
+    _fields_ = [
+        ("cxLeftWidth", ctypes.c_int),
+        ("cxRightWidth", ctypes.c_int),
+        ("cyTopHeight", ctypes.c_int),
+        ("cyBottomHeight", ctypes.c_int),
+    ]
+
+
+class _NCCALCSIZE_PARAMS(ctypes.Structure):
+    _fields_ = [
+        ("rgrc", wintypes.RECT * 3),
+        ("lppos", ctypes.c_void_p),
+    ]
+
+
+_WM_NCCALCSIZE = 0x0083
+_WM_NCHITTEST = 0x0084
+
+_HTCAPTION = 2
+_HTLEFT = 10
+_HTRIGHT = 11
+_HTTOP = 12
+_HTTOPLEFT = 13
+_HTTOPRIGHT = 14
+_HTBOTTOM = 15
+_HTBOTTOMLEFT = 16
+_HTBOTTOMRIGHT = 17
+
+_GWL_STYLE = -16
+_WS_CAPTION = 0x00C00000
+_WS_THICKFRAME = 0x00040000
+_WS_MINIMIZEBOX = 0x00020000
+_WS_MAXIMIZEBOX = 0x00010000
+_WS_SYSMENU = 0x00080000
+_SWP_NOMOVE = 0x0002
+_SWP_NOSIZE = 0x0001
+_SWP_NOZORDER = 0x0004
+_SWP_FRAMECHANGED = 0x0020
+_SM_CXSIZEFRAME = 32
+_SM_CYSIZEFRAME = 33
+_SM_CXPADDEDBORDER = 92
+
+
 def apply_win11_frameless_polish(window: QWidget) -> None:
-    """Enable native Windows 11 rounded corners + shadow and taskbar minimize toggle on a frameless window."""
-    if sys.platform != "win32":
+    """Enable native Windows 10/11 Aero Snap, rounded corners, shadow, and taskbar minimize on a frameless window."""
+    if sys.platform != "win32" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
         return
     try:
         hwnd = int(window.winId())
-        # Native Windows 11 rounded corners & subtle drop shadow
+        user32 = ctypes.windll.user32
+
+        # Restore native Win32 Aero Snap styles stripped by Qt's FramelessWindowHint so
+        # drag-to-edge Snap, Win+Left/Right/Up, and Windows 11 Snap Layouts all work natively.
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            get_style = user32.GetWindowLongPtrW
+            set_style = user32.SetWindowLongPtrW
+            get_style.argtypes = [wintypes.HWND, ctypes.c_int]
+            get_style.restype = ctypes.c_longlong
+            set_style.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_longlong]
+            set_style.restype = ctypes.c_longlong
+        else:
+            get_style = user32.GetWindowLongW
+            set_style = user32.SetWindowLongW
+            get_style.argtypes = [wintypes.HWND, ctypes.c_int]
+            get_style.restype = ctypes.c_long
+            set_style.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+            set_style.restype = ctypes.c_long
+
+        cur_style = get_style(hwnd, _GWL_STYLE)
+        new_style = (
+            cur_style
+            | _WS_THICKFRAME
+            | _WS_CAPTION
+            | _WS_MINIMIZEBOX
+            | _WS_MAXIMIZEBOX
+            | _WS_SYSMENU
+        )
+        if new_style != cur_style:
+            set_style(hwnd, _GWL_STYLE, new_style)
+            user32.SetWindowPos(
+                wintypes.HWND(hwnd),
+                None,
+                0,
+                0,
+                0,
+                0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_FRAMECHANGED,
+            )
+
+        # Extend DWM frame by 1px to keep native window drop shadow & smooth animations
+        margins = _MARGINS(0, 0, 0, 1)
+        ctypes.windll.dwmapi.DwmExtendFrameIntoClientArea(
+            ctypes.c_void_p(hwnd),
+            ctypes.byref(margins),
+        )
+
+        # Native Windows 11 rounded corners
         DWMWA_WINDOW_CORNER_PREFERENCE = 33
         DWMWCP_ROUND = ctypes.c_int(2)
         ctypes.windll.dwmapi.DwmSetWindowAttribute(
@@ -38,6 +131,99 @@ def apply_win11_frameless_polish(window: QWidget) -> None:
         )
     except Exception:
         pass
+
+
+def handle_win32_frameless_native_event(
+    window: QWidget,
+    titlebar: Optional["CustomTitleBar"],
+    event_type,
+    message,
+) -> Optional[tuple[bool, int]]:
+    """Handle Windows WM_NCCALCSIZE & WM_NCHITTEST so frameless windows support full native Aero Snap."""
+    if sys.platform != "win32" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        return None
+    if event_type not in (b"windows_generic_MSG", "windows_generic_MSG"):
+        return None
+    try:
+        msg = wintypes.MSG.from_address(int(message))
+    except Exception:
+        return None
+
+    u_msg = int(msg.message)
+    hwnd = msg.hWnd
+
+    if u_msg == _WM_NCCALCSIZE:
+        if msg.wParam:
+            try:
+                user32 = ctypes.windll.user32
+                if user32.IsZoomed(hwnd):
+                    # When maximized, inset client rect by the invisible Win32 resize border so
+                    # window contents never clip 8px outside the monitor work area.
+                    params = _NCCALCSIZE_PARAMS.from_address(int(msg.lParam))
+                    pad = int(user32.GetSystemMetrics(_SM_CXPADDEDBORDER))
+                    fx = int(user32.GetSystemMetrics(_SM_CXSIZEFRAME)) + pad
+                    fy = int(user32.GetSystemMetrics(_SM_CYSIZEFRAME)) + pad
+                    params.rgrc[0].left += fx
+                    params.rgrc[0].top += fy
+                    params.rgrc[0].right -= fx
+                    params.rgrc[0].bottom -= fy
+            except Exception:
+                pass
+            return True, 0
+        return None
+
+    if u_msg == _WM_NCHITTEST:
+        try:
+            user32 = ctypes.windll.user32
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return None
+
+            x = ctypes.c_short(int(msg.lParam) & 0xFFFF).value
+            y = ctypes.c_short((int(msg.lParam) >> 16) & 0xFFFF).value
+            dpr = max(1.0, float(window.devicePixelRatioF()))
+            border = int(round(6 * dpr))
+
+            # 1. Native OS edge & corner resizing (skipped when maximized)
+            if not user32.IsZoomed(hwnd):
+                on_left = x < rect.left + border
+                on_right = x >= rect.right - border
+                on_top = y < rect.top + border
+                on_bottom = y >= rect.bottom - border
+                if on_top and on_left:
+                    return True, _HTTOPLEFT
+                if on_top and on_right:
+                    return True, _HTTOPRIGHT
+                if on_bottom and on_left:
+                    return True, _HTBOTTOMLEFT
+                if on_bottom and on_right:
+                    return True, _HTBOTTOMRIGHT
+                if on_left:
+                    return True, _HTLEFT
+                if on_right:
+                    return True, _HTRIGHT
+                if on_top:
+                    return True, _HTTOP
+                if on_bottom:
+                    return True, _HTBOTTOM
+
+            # 2. Native HTCAPTION over our CustomTitleBar (excluding Min/Max/Close buttons)
+            #    enables full Windows Aero Snap (drag to edges, Win+Arrows, double-click maximize).
+            if titlebar is not None and titlebar.isVisible():
+                lx = int((x - rect.left) / dpr)
+                ly = int((y - rect.top) / dpr)
+                tb_origin = titlebar.mapTo(window, QPoint(0, 0))
+                local_x = lx - tb_origin.x()
+                local_y = ly - tb_origin.y()
+                if 0 <= local_x < titlebar.width() and 0 <= local_y < titlebar.height():
+                    child = titlebar.childAt(QPoint(local_x, local_y))
+                    if isinstance(child, QPushButton):
+                        return None
+                    return True, _HTCAPTION
+        except Exception:
+            return None
+
+    return None
 
 
 class CustomTitleBar(QFrame):
