@@ -54,6 +54,24 @@ def test_main_window_initializes_offline(tmp_path, monkeypatch) -> None:
         assert win._active_session is not None
         assert win._active_session.name == "Alpha Audit"
 
+        # Integrated DocumentDropTable: empty-state drop card shown when empty, hint strip shown once populated
+        assert win._table.acceptDrops()
+        assert not win._table._empty_overlay.isHidden()
+        assert win._drop_hint_bar.isHidden()
+
+        import pymupdf as fitz
+
+        sample_pdf = tmp_path / "dropped_into_table.pdf"
+        d = fitz.open()
+        d.new_page().insert_text((50, 72), "Client: Anna Nowak", fontsize=12)
+        d.save(str(sample_pdf))
+        d.close()
+
+        win._table.files_dropped.emit([sample_pdf])
+        assert win._table.rowCount() == 1
+        assert win._table._empty_overlay.isHidden()
+        assert not win._drop_hint_bar.isHidden()
+
         # Verify Gear Icon Global Settings dialog has Maximize button enabled & 5 sections!
         gear_dlg = GlobalSettingsDialog(
             policy=win._global_policy,

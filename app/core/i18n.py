@@ -1092,6 +1092,15 @@ PL_TRANSLATIONS: dict[str, str] = {
         "Aplikacja zawiera zaszyfrowany pakiet reguł i logotypów firmowych. Wpisz hasło zespołu jeden raz, aby aktywować go lokalnie."
     ),
     "Unlock Once...": "Odblokuj raz...",
+    # --- Integrated Table Drop Zone ---
+    "Drag PDFs or scanned images directly onto this list  •  PDF, PNG, JPG, TIFF": (
+        "Przeciągnij pliki PDF lub skany bezpośrednio na tę listę  •  PDF, PNG, JPG, TIFF"
+    ),
+    "⬇ Drop files or folders here to add them": "⬇ Upuść pliki lub foldery tutaj, aby je dodać",
+    "⬇ Drag more documents or folders directly onto the list above  •  PDF, PNG, JPG, TIFF": (
+        "⬇ Upuść kolejne dokumenty lub foldery bezpośrednio na listę powyżej  •  PDF, PNG, JPG, TIFF"
+    ),
+    "+ Add Documents": "+ Dodaj dokumenty",
 }
 
 

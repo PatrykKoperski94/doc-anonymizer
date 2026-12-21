@@ -104,8 +104,162 @@ from app.ui.titlebar import (
 )
 
 
-class DropZoneFrame(QFrame):
-    """Interactive drag-and-drop area accepting PDFs/images — click or double-click to choose files or a folder."""
+class DocumentDropTable(QTableWidget):
+    """Documents inventory table with integrated drag-and-drop, empty-state card, and live drop overlay."""
+
+    files_dropped = Signal(list)
+    browse_files_requested = Signal()
+    browse_folder_requested = Signal()
+
+    def __init__(self, rows: int = 0, cols: int = 7, parent: Optional[QWidget] = None) -> None:
+        super().__init__(rows, cols, parent)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly)
+        self._drag_active = False
+
+        # 1. Centered Empty-State Drop Card inside the table viewport (shown only when 0 documents)
+        self._empty_overlay = QWidget(self.viewport())
+        self._empty_overlay.setStyleSheet("background: transparent;")
+        eo_lay = QVBoxLayout(self._empty_overlay)
+        eo_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        eo_lay.setContentsMargins(24, 24, 24, 24)
+
+        card = QFrame()
+        card.setObjectName("emptyDropCard")
+        card.setStyleSheet(
+            "QFrame#emptyDropCard {"
+            "  background-color: rgba(17, 27, 46, 0.72);"
+            "  border: 1.5px dashed #334a6e;"
+            "  border-radius: 14px;"
+            "}"
+        )
+        card.setMaximumWidth(520)
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(32, 28, 32, 26)
+        cl.setSpacing(10)
+        cl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        badge_ico = QLabel("⬇")
+        badge_ico.setFixedSize(44, 44)
+        badge_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge_ico.setStyleSheet(
+            "background-color: rgba(59, 130, 246, 0.16);"
+            "color: #60a5fa;"
+            "border: 1px solid rgba(96, 165, 250, 0.35);"
+            "border-radius: 22px;"
+            "font-size: 20px;"
+            "font-weight: 700;"
+        )
+        cl.addWidget(badge_ico, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        lbl_title = QLabel(tr("Drop documents or folders here"))
+        lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_title.setStyleSheet("font-size: 16px; font-weight: 700; color: #f1f5f9;")
+        cl.addWidget(lbl_title)
+
+        lbl_sub = QLabel(tr("Drag PDFs or scanned images directly onto this list  •  PDF, PNG, JPG, TIFF"))
+        lbl_sub.setObjectName("mutedLabel")
+        lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_sub.setWordWrap(True)
+        cl.addWidget(lbl_sub)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        btn_row.setContentsMargins(0, 6, 0, 0)
+        btn_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        btn_files = QPushButton(tr("Select Files..."))
+        btn_files.setObjectName("primaryBtn")
+        btn_files.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_files.clicked.connect(self.browse_files_requested.emit)
+
+        btn_folder = QPushButton(tr("Select Folder..."))
+        btn_folder.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_folder.clicked.connect(self.browse_folder_requested.emit)
+
+        btn_row.addWidget(btn_files)
+        btn_row.addWidget(btn_folder)
+        cl.addLayout(btn_row)
+
+        eo_lay.addWidget(card)
+
+        # 2. Translucent Glowing Drag-Hover Overlay (shown over empty OR populated table while dragging)
+        self._drag_overlay = QWidget(self.viewport())
+        self._drag_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._drag_overlay.setStyleSheet(
+            "background-color: rgba(37, 99, 235, 0.16);"
+            "border: 2px dashed #60a5fa;"
+            "border-radius: 10px;"
+        )
+        do_lay = QVBoxLayout(self._drag_overlay)
+        do_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pill = QLabel(tr("⬇ Drop files or folders here to add them"))
+        pill.setStyleSheet(
+            "background-color: #1d4ed8;"
+            "color: #ffffff;"
+            "border: 1px solid #93c5fd;"
+            "border-radius: 18px;"
+            "padding: 10px 22px;"
+            "font-size: 14px;"
+            "font-weight: 700;"
+        )
+        do_lay.addWidget(pill, alignment=Qt.AlignmentFlag.AlignCenter)
+        self._drag_overlay.setVisible(False)
+
+        self.update_overlays()
+
+    def _sync_overlay_geometry(self) -> None:
+        vp_rect = self.viewport().rect()
+        self._empty_overlay.setGeometry(vp_rect)
+        self._drag_overlay.setGeometry(vp_rect.adjusted(3, 3, -3, -3))
+
+    def update_overlays(self) -> None:
+        self._sync_overlay_geometry()
+        self._drag_overlay.setVisible(self._drag_active)
+        self._empty_overlay.setVisible(self.rowCount() == 0 and not self._drag_active)
+        if self._drag_active:
+            self._drag_overlay.raise_()
+        elif self.rowCount() == 0:
+            self._empty_overlay.raise_()
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._sync_overlay_geometry()
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            self._drag_active = True
+            self.update_overlays()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # type: ignore[override]
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # type: ignore[override]
+        self._drag_active = False
+        self.update_overlays()
+        event.accept()
+
+    def dropEvent(self, event: QDropEvent) -> None:  # type: ignore[override]
+        self._drag_active = False
+        self.update_overlays()
+        if event.mimeData().hasUrls():
+            paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
+            if paths:
+                event.acceptProposedAction()
+                self.files_dropped.emit(paths)
+                return
+        event.ignore()
+
+
+class CompactDropHintBar(QFrame):
+    """Subtle integrated drop-hint strip shown beneath the populated documents table."""
 
     files_dropped = Signal(list)
     browse_files_requested = Signal()
@@ -113,67 +267,68 @@ class DropZoneFrame(QFrame):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setObjectName("dropZone")
-        self.setProperty("dragActive", False)
+        self.setObjectName("dropHintBar")
         self.setAcceptDrops(True)
-        self.setMinimumHeight(88)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet(
+            "QFrame#dropHintBar {"
+            "  background-color: #0d1526;"
+            "  border: 1px dashed #24344f;"
+            "  border-radius: 8px;"
+            "}"
+        )
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 6, 10, 6)
+        lay.setSpacing(10)
 
-        layout = QVBoxLayout(self)
-        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.setSpacing(4)
-        title = QLabel(tr("Drop documents or folders here"))
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title.setStyleSheet("font-size: 15px; font-weight: 600;")
-        sub = QLabel(tr("Click or double-click to select files or folders  •  PDF, PNG, JPG, TIFF"))
-        sub.setObjectName("mutedLabel")
-        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(title)
-        layout.addWidget(sub)
+        lbl = QLabel(tr("⬇ Drag more documents or folders directly onto the list above  •  PDF, PNG, JPG, TIFF"))
+        lbl.setObjectName("mutedLabel")
+        lbl.setStyleSheet("font-size: 12px;")
+        lay.addWidget(lbl, 1)
 
-    def _refresh_style(self, active: bool) -> None:
-        self.setProperty("dragActive", active)
-        self.style().unpolish(self)
-        self.style().polish(self)
+        btn_add = QPushButton(tr("+ Add Documents"))
+        btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_add.clicked.connect(self._show_menu)
+        lay.addWidget(btn_add, 0)
 
-    def _show_browse_menu(self, global_pos: QPoint) -> None:
+    def _show_menu(self) -> None:
+        btn = self.sender()
         menu = QMenu(self)
         act_files = menu.addAction(tr("Select Files..."))
         act_folder = menu.addAction(tr("Select Folder..."))
-        chosen = menu.exec(global_pos)
+        pos = btn.mapToGlobal(QPoint(0, btn.height())) if isinstance(btn, QPushButton) else self.mapToGlobal(QPoint(0, 0))
+        chosen = menu.exec(pos)
         if chosen == act_files:
             self.browse_files_requested.emit()
         elif chosen == act_folder:
             self.browse_folder_requested.emit()
 
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._show_browse_menu(event.globalPosition().toPoint())
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._show_browse_menu(event.globalPosition().toPoint())
-            event.accept()
-            return
-        super().mouseDoubleClickEvent(event)
-
-    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
-            self._refresh_style(True)
+            self.setStyleSheet(
+                "QFrame#dropHintBar {"
+                "  background-color: rgba(37, 99, 235, 0.16);"
+                "  border: 1.5px dashed #60a5fa;"
+                "  border-radius: 8px;"
+                "}"
+            )
         else:
             event.ignore()
 
     def dragLeaveEvent(self, event) -> None:  # type: ignore[override]
-        self._refresh_style(False)
+        self.setStyleSheet(
+            "QFrame#dropHintBar {"
+            "  background-color: #0d1526;"
+            "  border: 1px dashed #24344f;"
+            "  border-radius: 8px;"
+            "}"
+        )
 
-    def dropEvent(self, event: QDropEvent) -> None:
-        self._refresh_style(False)
+    def dropEvent(self, event: QDropEvent) -> None:  # type: ignore[override]
+        self.dragLeaveEvent(event)
         paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
         if paths:
+            event.acceptProposedAction()
             self.files_dropped.emit(paths)
 
 
@@ -796,16 +951,12 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(14, 14, 14, 14)
         lay.setSpacing(12)
 
-        # Interactive Drop Zone (drop OR click/double-click to pick files or folders)
-        self._drop_zone = DropZoneFrame()
-        self._drop_zone.files_dropped.connect(self._add_paths)
-        self._drop_zone.browse_files_requested.connect(self._browse_files)
-        self._drop_zone.browse_folder_requested.connect(self._browse_folder)
-        lay.addWidget(self._drop_zone)
-
-        # Spacious Documents Table with inline Review & Remove actions directly on each row
-        self._table = QTableWidget(0, 7)
+        # Spacious Documents Inventory Table with integrated drag-and-drop & empty-state drop card
+        self._table = DocumentDropTable(0, 7)
         style_clean_table(self._table)
+        self._table.files_dropped.connect(self._add_paths)
+        self._table.browse_files_requested.connect(self._browse_files)
+        self._table.browse_folder_requested.connect(self._browse_folder)
         self._table.verticalHeader().setDefaultSectionSize(44)
         self._table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._table.setHorizontalHeaderLabels(
@@ -830,6 +981,14 @@ class MainWindow(QMainWindow):
         self._table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._table.customContextMenuRequested.connect(self._on_files_table_context_menu)
         lay.addWidget(self._table, 1)
+
+        # Subtle integrated hint strip below the table (visible once >= 1 document is present)
+        self._drop_hint_bar = CompactDropHintBar()
+        self._drop_hint_bar.files_dropped.connect(self._add_paths)
+        self._drop_hint_bar.browse_files_requested.connect(self._browse_files)
+        self._drop_hint_bar.browse_folder_requested.connect(self._browse_folder)
+        self._drop_hint_bar.setVisible(False)
+        lay.addWidget(self._drop_hint_bar)
 
         # Minimal, uncluttered Bottom Action Bar (elided status + centered progress never stretches window!)
         bot = QHBoxLayout()
@@ -1561,6 +1720,8 @@ class MainWindow(QMainWindow):
     def _refresh_files_table(self) -> None:
         self._table.setRowCount(0)
         if self._active_session is None:
+            self._table.update_overlays()
+            self._drop_hint_bar.setVisible(False)
             return
         is_running_this = self._is_session_running(self._active_session.id)
         spinner = _SPINNER_FRAMES[self._spinner_idx % len(_SPINNER_FRAMES)]
@@ -1572,6 +1733,8 @@ class MainWindow(QMainWindow):
                 st_item = QTableWidgetItem(f"{spinner} {self._row_stage_text[row]}")
                 st_item.setForeground(QColor("#93c5fd"))
                 self._table.setItem(row, 1, st_item)
+        self._table.update_overlays()
+        self._drop_hint_bar.setVisible(self._table.rowCount() > 0)
 
     def _update_row_display(self, row: int, res: FileProcessResult) -> None:
         label_map = {
