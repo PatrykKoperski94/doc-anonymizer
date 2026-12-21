@@ -53,6 +53,9 @@ def test_main_window_initializes_offline(tmp_path, monkeypatch) -> None:
         assert win._main_stack.currentIndex() == 2
         assert win._active_session is not None
         assert win._active_session.name == "Alpha Audit"
+        assert not hasattr(win, "_txt_sess_name")
+        row_w = win._sess_list.itemWidget(win._sess_list.item(0))
+        assert row_w is not None and hasattr(row_w, "_btn_rename")
 
         # Integrated DocumentDropTable: empty-state drop card shown when empty, top bar shown once populated
         assert win._table.acceptDrops()

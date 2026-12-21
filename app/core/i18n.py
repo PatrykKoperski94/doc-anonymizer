@@ -1121,6 +1121,8 @@ PL_TRANSLATIONS: dict[str, str] = {
     "Drop a logo image here, upload a file, or paste a screenshot (Win+Shift+S)": (
         "Upuść tutaj obraz logo, wgraj plik lub wklej zrzut ekranu (Win+Shift+S)"
     ),
+    "Drop a logo image here": "Upuść tutaj obraz logo",
+    "or use Upload / Paste (Win+Shift+S) above": "lub użyj Wgraj / Wklej (Win+Shift+S) powyżej",
     "Always Keep Visible": "Zawsze zostawiaj widoczne",
     "Clear All": "Wyczyść",
     "Type a word or phrase and press Enter...": "Wpisz słowo lub frazę i naciśnij Enter...",

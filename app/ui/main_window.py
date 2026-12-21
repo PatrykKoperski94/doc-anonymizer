@@ -416,6 +416,140 @@ class _LogoDropPanel(QFrame):
             event.ignore()
 
 
+class _LogoEmptyDropArea(QFrame):
+    """Full-height clickable empty-state drop zone filling the Logos & Visual Stamps panel."""
+
+    clicked = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("logoEmptyDrop")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+        lay = QVBoxLayout(self)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.setContentsMargins(18, 18, 18, 18)
+        lay.setSpacing(6)
+
+        icon = QLabel("🖼")
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon.setStyleSheet("font-size: 20px; background: transparent;")
+        title = QLabel(tr("Drop a logo image here"))
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setWordWrap(True)
+        title.setStyleSheet("color: #e2e8f0; font-size: 13px; font-weight: 600; background: transparent;")
+        sub = QLabel(tr("or use Upload / Paste (Win+Shift+S) above"))
+        sub.setObjectName("mutedLabel")
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub.setWordWrap(True)
+        sub.setStyleSheet("background: transparent;")
+
+        lay.addWidget(icon)
+        lay.addWidget(title)
+        lay.addWidget(sub)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class _SidebarSessionRowWidget(QWidget):
+    """Compact left-sidebar session row with elided name, live file/scan status, and inline rename pencil."""
+
+    rename_clicked = Signal(str)
+
+    def __init__(self, session_id: str, name: str, subtitle: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.session_id = session_id
+        self._full_name = name
+        self._selected = False
+        self._hovered = False
+        self._status_color: Optional[str] = None
+        self.setStyleSheet("background: transparent;")
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 7, 6, 7)
+        lay.setSpacing(6)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(2)
+
+        self._lbl_name = QLabel()
+        self._lbl_name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._lbl_name.setMinimumWidth(0)
+        self._lbl_sub = QLabel()
+        self._lbl_sub.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._lbl_sub.setMinimumWidth(0)
+
+        text_col.addWidget(self._lbl_name)
+        text_col.addWidget(self._lbl_sub)
+        lay.addLayout(text_col, 1)
+
+        self._btn_rename = QPushButton("✎")
+        self._btn_rename.setObjectName("sidebarPencilBtn")
+        self._btn_rename.setFixedSize(26, 26)
+        self._btn_rename.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_rename.setToolTip(tr("Rename Session"))
+        self._btn_rename.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_rename.clicked.connect(lambda _=False: self.rename_clicked.emit(self.session_id))
+        lay.addWidget(self._btn_rename, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.set_content(name, subtitle)
+        self._sync_styles()
+
+    def set_content(self, name: str, subtitle: str, status_color: Optional[str] = None) -> None:
+        self._full_name = name
+        self._status_color = status_color
+        self.setToolTip(name)
+        self._lbl_sub.setText(subtitle)
+        self._update_elided_name()
+        self._sync_styles()
+
+    def set_selected(self, selected: bool) -> None:
+        self._selected = selected
+        self._sync_styles()
+
+    def _update_elided_name(self) -> None:
+        avail = max(120, self._lbl_name.width() if self._lbl_name.width() > 20 else 172)
+        fm = QFontMetrics(self._lbl_name.font())
+        self._lbl_name.setText(fm.elidedText(self._full_name, Qt.TextElideMode.ElideRight, avail))
+
+    def _sync_styles(self) -> None:
+        if self._selected:
+            name_col = "#ffffff"
+            sub_col = self._status_color or "#dbeafe"
+            weight = "600"
+        else:
+            name_col = "#e2e8f0"
+            sub_col = self._status_color or "#94a3b8"
+            weight = "500"
+        self._lbl_name.setStyleSheet(f"color: {name_col}; font-size: 13px; font-weight: {weight}; background: transparent;")
+        self._lbl_sub.setStyleSheet(f"color: {sub_col}; font-size: 11px; background: transparent;")
+        self._btn_rename.setVisible(self._selected or self._hovered)
+        self._btn_rename.setProperty("rowSelected", "true" if self._selected else "false")
+        self._btn_rename.style().unpolish(self._btn_rename)
+        self._btn_rename.style().polish(self._btn_rename)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._update_elided_name()
+
+    def enterEvent(self, event) -> None:  # type: ignore[override]
+        self._hovered = True
+        self._sync_styles()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # type: ignore[override]
+        self._hovered = False
+        self._sync_styles()
+        super().leaveEvent(event)
+
+
 _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
 
@@ -887,6 +1021,7 @@ class MainWindow(QMainWindow):
 
         self._sess_list = QListWidget()
         self._sess_list.setObjectName("sidebarList")
+        self._sess_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._sess_list.itemClicked.connect(self._on_sidebar_session_clicked)
         side_lay.addWidget(self._sess_list, 1)
 
@@ -1057,25 +1192,15 @@ class MainWindow(QMainWindow):
         self._table.customContextMenuRequested.connect(self._on_files_table_context_menu)
         lay.addWidget(self._table, 1)
 
-        # Uncluttered Bottom Action Bar: Session name on the left, live progress in the middle, action buttons on the right
+        # Uncluttered Bottom Action Bar: live progress on the left, action buttons on the right
         bot = QHBoxLayout()
         bot.setSpacing(10)
-
-        lbl_s = QLabel(tr("Session:"))
-        lbl_s.setObjectName("mutedLabel")
-        self._txt_sess_name = QLineEdit()
-        self._txt_sess_name.setMinimumWidth(160)
-        self._txt_sess_name.setMaximumWidth(360)
-        self._txt_sess_name.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        self._txt_sess_name.setStyleSheet("font-size: 13px; font-weight: 600;")
-        self._txt_sess_name.textChanged.connect(self._adjust_session_name_width)
-        self._txt_sess_name.editingFinished.connect(self._on_session_name_edited)
 
         self._inline_scan_box = QWidget()
         self._inline_scan_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._inline_scan_box.setMinimumWidth(0)
         scan_box_lay = QHBoxLayout(self._inline_scan_box)
-        scan_box_lay.setContentsMargins(6, 0, 0, 0)
+        scan_box_lay.setContentsMargins(0, 0, 0, 0)
         scan_box_lay.setSpacing(10)
 
         self._lbl_scan_status = QLabel("")
@@ -1108,8 +1233,6 @@ class MainWindow(QMainWindow):
         self._btn_export_zip.setObjectName("successBtn")
         self._btn_export_zip.clicked.connect(self._export_session_zip)
 
-        bot.addWidget(lbl_s, 0, Qt.AlignmentFlag.AlignVCenter)
-        bot.addWidget(self._txt_sess_name, 0, Qt.AlignmentFlag.AlignVCenter)
         bot.addWidget(self._inline_scan_box, 1, Qt.AlignmentFlag.AlignVCenter)
         bot.addWidget(self._btn_cancel, 0, Qt.AlignmentFlag.AlignVCenter)
         bot.addWidget(self._btn_scan_review, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1173,6 +1296,7 @@ class MainWindow(QMainWindow):
         rules_scroll = QScrollArea()
         rules_scroll.setObjectName("transparentScroll")
         rules_scroll.setWidgetResizable(True)
+        rules_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         rules_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         self._local_cards_host = QWidget()
         self._local_cards_lay = QVBoxLayout(self._local_cards_host)
@@ -1223,10 +1347,11 @@ class MainWindow(QMainWindow):
         logo_scroll = QScrollArea()
         logo_scroll.setObjectName("transparentScroll")
         logo_scroll.setWidgetResizable(True)
+        logo_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         logo_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         self._local_logos_host = QWidget()
         self._local_logos_lay = QVBoxLayout(self._local_logos_host)
-        self._local_logos_lay.setContentsMargins(0, 2, 4, 2)
+        self._local_logos_lay.setContentsMargins(0, 2, 0, 2)
         self._local_logos_lay.setSpacing(8)
         logo_scroll.setWidget(self._local_logos_host)
         ll.addWidget(logo_scroll, 1)
@@ -1276,6 +1401,7 @@ class MainWindow(QMainWindow):
         allow_scroll = QScrollArea()
         allow_scroll.setObjectName("transparentScroll")
         allow_scroll.setWidgetResizable(True)
+        allow_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         allow_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         self._local_allow_chips_host = QWidget()
         self._local_allow_chips_lay = _FlowLayout(self._local_allow_chips_host, h_spacing=6, v_spacing=6)
@@ -1312,6 +1438,7 @@ class MainWindow(QMainWindow):
             b.style().polish(b)
         if which != "session":
             self._sess_list.clearSelection()
+            self._sync_sidebar_selection_styles(None)
 
     def _show_welcome_page(self) -> None:
         self._active_session = None
@@ -1345,7 +1472,6 @@ class MainWindow(QMainWindow):
         self._session_rules_dirty = False
         self._sync_workspace_from_session(loaded)
         self._main_stack.setCurrentIndex(2)
-        self._txt_sess_name.clearFocus()
         self._title_bar.set_center_title(loaded.name)
         self._set_nav_active("session")
         self._highlight_sidebar_session(session_id)
@@ -1390,22 +1516,40 @@ class MainWindow(QMainWindow):
         spinner = _SPINNER_FRAMES[self._spinner_idx % len(_SPINNER_FRAMES)]
         for idx, s in enumerate(self._filtered_sessions):
             tag = tr("{n} file(s)", n=len(s.documents))
+            status_color: Optional[str] = None
             if self._is_session_running(s.id):
                 pct = int(round(self._scan_permille / 10.0))
-                status_suffix = f"  •  {spinner} {tr('Scanning {pct}%', pct=pct)}"
+                subtitle = f"{tag}  •  {spinner} {tr('Scanning {pct}%', pct=pct)}"
+                status_color = "#93c5fd"
             else:
                 qpos = self._queue_position(s.id)
-                status_suffix = f"  •  ⏳ {tr('Queued #{pos}', pos=qpos)}" if qpos > 0 else ""
-            item = QListWidgetItem(f"{s.name}\n  {tag}{status_suffix}")
+                if qpos > 0:
+                    subtitle = f"{tag}  •  ⏳ {tr('Queued #{pos}', pos=qpos)}"
+                    status_color = "#fbbf24"
+                else:
+                    subtitle = tag
+            item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, s.id)
-            if self._is_session_running(s.id):
-                item.setForeground(QColor("#93c5fd"))
-            elif self._queue_position(s.id) > 0:
-                item.setForeground(QColor("#fbbf24"))
+            item.setSizeHint(QSize(0, 52))
             self._sess_list.addItem(item)
-            if active_id and s.id == active_id:
+            row_widget = _SidebarSessionRowWidget(s.id, s.name, subtitle)
+            row_widget.set_content(s.name, subtitle, status_color=status_color)
+            row_widget.rename_clicked.connect(self._rename_session_by_id)
+            is_sel = bool(active_id and s.id == active_id)
+            row_widget.set_selected(is_sel)
+            self._sess_list.setItemWidget(item, row_widget)
+            if is_sel:
                 self._sess_list.setCurrentRow(idx)
         self._sess_list.blockSignals(False)
+
+    def _sync_sidebar_selection_styles(self, active_id: Optional[str]) -> None:
+        for i in range(self._sess_list.count()):
+            item = self._sess_list.item(i)
+            if item is None:
+                continue
+            w = self._sess_list.itemWidget(item)
+            if isinstance(w, _SidebarSessionRowWidget):
+                w.set_selected(bool(active_id and item.data(Qt.ItemDataRole.UserRole) == active_id))
 
     def _highlight_sidebar_session(self, session_id: str) -> None:
         self._sess_list.blockSignals(True)
@@ -1415,6 +1559,7 @@ class MainWindow(QMainWindow):
                 self._sess_list.setCurrentRow(i)
                 break
         self._sess_list.blockSignals(False)
+        self._sync_sidebar_selection_styles(session_id)
 
     def _on_sidebar_session_clicked(self, item: QListWidgetItem) -> None:
         sid = item.data(Qt.ItemDataRole.UserRole)
@@ -1438,14 +1583,33 @@ class MainWindow(QMainWindow):
         self._open_session_by_id(new_sess.id)
 
     def _rename_session_by_id(self, session_id: str) -> None:
-        sess = self._session_store.load_session(session_id)
+        # Use in-memory active/running session when renaming so unsaved state isn't overwritten.
+        if self._active_session and self._active_session.id == session_id:
+            sess = self._active_session
+        elif self._running_session_data and self._running_session_data.id == session_id:
+            sess = self._running_session_data
+        else:
+            sess = self._session_store.load_session(session_id)
         if sess is None:
             return
         new_name, ok = QInputDialog.getText(self, tr("Rename Session"), tr("Session name:"), text=sess.name)
-        if ok and new_name.strip():
-            sess.name = new_name.strip()
+        cleaned = new_name.strip()
+        if ok and cleaned and cleaned != sess.name:
+            sess.name = cleaned
             self._session_store.save_session(sess)
+            if self._active_session and self._active_session.id == session_id:
+                self._active_session.name = cleaned
+                if self._main_stack.currentIndex() == 2:
+                    self._title_bar.set_center_title(cleaned)
+            if self._running_session_data and self._running_session_data.id == session_id:
+                self._running_session_data.name = cleaned
+            if self._running_job and self._running_job.session_id == session_id:
+                self._running_job.session_name = cleaned
+            for job in self._scan_queue:
+                if job.session_id == session_id:
+                    job.session_name = cleaned
             self._reload_sessions_index()
+            self._update_queue_banner()
 
     def _duplicate_session_by_id(self, session_id: str) -> None:
         sess = self._session_store.load_session(session_id)
@@ -1492,17 +1656,7 @@ class MainWindow(QMainWindow):
     # Active Session Sync & Helpers
     # ------------------------------------------------------------------
 
-    def _adjust_session_name_width(self) -> None:
-        fm = QFontMetrics(self._txt_sess_name.font())
-        text_w = fm.horizontalAdvance(self._txt_sess_name.text() or "Session") + 36
-        self._txt_sess_name.setFixedWidth(max(160, min(320, text_w)))
-
     def _sync_workspace_from_session(self, session: SessionData) -> None:
-        self._txt_sess_name.blockSignals(True)
-        self._txt_sess_name.setText(session.name)
-        self._txt_sess_name.setCursorPosition(0)
-        self._txt_sess_name.blockSignals(False)
-        self._adjust_session_name_width()
         if self._main_stack.currentIndex() == 2:
             self._title_bar.set_center_title(session.name)
 
@@ -1529,16 +1683,6 @@ class MainWindow(QMainWindow):
     # Accessor used by tests & Playground
     def _get_current_policy(self) -> PolicyConfig:
         return self._get_effective_policy()
-
-    def _on_session_name_edited(self) -> None:
-        if self._active_session is None:
-            return
-        self._txt_sess_name.clearFocus()
-        self._txt_sess_name.setCursorPosition(0)
-        name = self._txt_sess_name.text().strip()
-        if name and name != self._active_session.name:
-            self._active_session.name = name
-            self._save_active_session()
 
     def _mark_session_rules_dirty(self) -> None:
         if self._active_session and any(d.pages for d in self._active_session.documents):
@@ -1817,28 +1961,9 @@ class MainWindow(QMainWindow):
                 item.widget().deleteLater()
 
         if self._active_session is None or not self._active_session.local_logo_templates:
-            drop_btn = QPushButton(tr("Drop a logo image here, upload a file, or paste a screenshot (Win+Shift+S)"))
-            drop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            drop_btn.setStyleSheet(
-                "QPushButton {"
-                "  background-color: rgba(15, 23, 42, 0.45);"
-                "  border: 1.5px dashed #334155;"
-                "  border-radius: 10px;"
-                "  color: #94a3b8;"
-                "  font-size: 12px;"
-                "  font-weight: 400;"
-                "  padding: 22px 16px;"
-                "}"
-                "QPushButton:hover {"
-                "  border-color: #60a5fa;"
-                "  color: #e2e8f0;"
-                "  background-color: rgba(30, 58, 95, 0.35);"
-                "}"
-            )
-            drop_btn.clicked.connect(self._upload_local_logo)
-            self._local_logos_lay.addStretch(1)
-            self._local_logos_lay.addWidget(drop_btn)
-            self._local_logos_lay.addStretch(1)
+            drop_area = _LogoEmptyDropArea()
+            drop_area.clicked.connect(self._upload_local_logo)
+            self._local_logos_lay.addWidget(drop_area, 1)
             return
 
         for idx, tmpl in enumerate(self._active_session.local_logo_templates):
@@ -2748,14 +2873,23 @@ class MainWindow(QMainWindow):
             if s is None:
                 continue
             tag = tr("{n} file(s)", n=len(s.documents))
+            row_w = self._sess_list.itemWidget(item)
             if self._is_session_running(sid):
-                item.setText(f"{s.name}\n  {tag}  •  {spinner} {tr('Scanning {pct}%', pct=pct)}")
-                item.setForeground(QColor("#93c5fd"))
+                sub = f"{tag}  •  {spinner} {tr('Scanning {pct}%', pct=pct)}"
+                if isinstance(row_w, _SidebarSessionRowWidget):
+                    row_w.set_content(s.name, sub, status_color="#93c5fd")
+                else:
+                    item.setText(f"{s.name}\n  {sub}")
+                    item.setForeground(QColor("#93c5fd"))
             else:
                 qpos = self._queue_position(sid)
                 if qpos > 0:
-                    item.setText(f"{s.name}\n  {tag}  •  ⏳ {tr('Queued #{pos}', pos=qpos)}")
-                    item.setForeground(QColor("#fbbf24"))
+                    sub = f"{tag}  •  ⏳ {tr('Queued #{pos}', pos=qpos)}"
+                    if isinstance(row_w, _SidebarSessionRowWidget):
+                        row_w.set_content(s.name, sub, status_color="#fbbf24")
+                    else:
+                        item.setText(f"{s.name}\n  {sub}")
+                        item.setForeground(QColor("#fbbf24"))
 
     def _sync_live_progress_widgets(self) -> None:
         """Update both the persistent bottom queue banner and the active session's inline progress widgets."""

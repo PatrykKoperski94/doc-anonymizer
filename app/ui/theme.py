@@ -317,9 +317,9 @@ def build_stylesheet(_theme: str = "dark") -> str:
         outline: 0;
     }}
     QListWidget#sidebarList::item {{
-        padding: 9px 10px;
-        border-radius: 7px;
-        margin-bottom: 3px;
+        padding: 0px;
+        border-radius: 8px;
+        margin-bottom: 4px;
         color: #cbd5e1;
     }}
     QListWidget#sidebarList::item:hover {{
@@ -330,6 +330,30 @@ def build_stylesheet(_theme: str = "dark") -> str:
         background-color: {c['primary']};
         color: #ffffff;
         font-weight: 600;
+    }}
+    QPushButton#sidebarPencilBtn {{
+        background: transparent;
+        border: none;
+        border-radius: 6px;
+        color: #94a3b8;
+        font-size: 13px;
+        padding: 0px;
+    }}
+    QPushButton#sidebarPencilBtn[rowSelected="true"] {{
+        color: rgba(255, 255, 255, 0.85);
+    }}
+    QPushButton#sidebarPencilBtn:hover {{
+        background-color: rgba(255, 255, 255, 0.14);
+        color: #ffffff;
+    }}
+    QFrame#logoEmptyDrop {{
+        background-color: rgba(15, 23, 42, 0.45);
+        border: 1.5px dashed #334155;
+        border-radius: 10px;
+    }}
+    QFrame#logoEmptyDrop:hover {{
+        border-color: #60a5fa;
+        background-color: rgba(30, 58, 95, 0.35);
     }}
     QFrame#dropZone {{
         border: 2px dashed {c['border']};
