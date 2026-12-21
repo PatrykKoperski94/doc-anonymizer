@@ -183,6 +183,99 @@ def build_stylesheet(_theme: str = "dark") -> str:
         border: 1px solid {c['border_subtle']};
         border-radius: 10px;
     }}
+    QFrame#sectionPanel {{
+        background-color: {c['surface_alt']};
+        border: 1px solid {c['border_subtle']};
+        border-radius: 12px;
+    }}
+    QFrame#sectionPanel[dragActive="true"] {{
+        border: 2px dashed {c['border_hover']};
+        background-color: {c['drop_active']};
+    }}
+    QFrame#panelDivider {{
+        background-color: {c['border_subtle']};
+        min-height: 1px;
+        max-height: 1px;
+        border: none;
+    }}
+    QScrollArea#transparentScroll,
+    QScrollArea#transparentScroll > QWidget > QWidget {{
+        background: transparent;
+        border: none;
+    }}
+    QLabel#countPill {{
+        background-color: #1e293b;
+        color: #93c5fd;
+        border: 1px solid #334155;
+        font-weight: 600;
+        font-size: 11px;
+        padding: 1px 8px;
+        border-radius: 9px;
+    }}
+    QFrame#allowChip {{
+        background-color: #1e293b;
+        border: 1px solid #334155;
+        border-radius: 13px;
+    }}
+    QFrame#allowChip:hover {{
+        border-color: #60a5fa;
+    }}
+    QPushButton#chipRemoveBtn {{
+        background: transparent;
+        border: none;
+        border-radius: 8px;
+        color: #94a3b8;
+        font-size: 13px;
+        font-weight: 700;
+        padding: 0px 4px;
+        min-width: 18px;
+        max-width: 18px;
+        min-height: 18px;
+        max-height: 18px;
+    }}
+    QPushButton#chipRemoveBtn:hover {{
+        background-color: #334155;
+        color: #fca5a5;
+    }}
+    QPushButton#compactBtn {{
+        background-color: {c['btn_bg']};
+        color: {c['btn_text']};
+        border: 1px solid {c['border']};
+        border-radius: 7px;
+        padding: 4px 11px;
+        font-size: 12px;
+        font-weight: 500;
+    }}
+    QPushButton#compactBtn:hover {{
+        background-color: {c['btn_hover']};
+        border-color: {c['border_hover']};
+    }}
+    QPushButton#compactPrimaryBtn {{
+        background-color: {c['primary']};
+        color: #ffffff;
+        border: none;
+        border-radius: 7px;
+        padding: 5px 12px;
+        font-size: 12px;
+        font-weight: 600;
+    }}
+    QPushButton#compactPrimaryBtn:hover {{
+        background-color: {c['primary_hover']};
+    }}
+    QPushButton#subtleLinkBtn {{
+        background: transparent;
+        color: #94a3b8;
+        border: 1px solid transparent;
+        border-radius: 6px;
+        padding: 4px 9px;
+        font-size: 12px;
+        font-weight: 500;
+    }}
+    QPushButton#subtleLinkBtn:hover {{
+        background-color: #1e293b;
+        color: #f1f5f9;
+        border-color: #334155;
+    }}
     QFrame#sidebarFrame {{
         background-color: {c['sidebar']};
         border-right: 1px solid {c['border']};

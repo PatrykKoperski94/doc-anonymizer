@@ -72,6 +72,18 @@ def test_main_window_initializes_offline(tmp_path, monkeypatch) -> None:
         assert win._table._empty_overlay.isHidden()
         assert not win._table_top_bar.isHidden()
 
+        # Redesigned Session Rules tab: quick-add keep-visible chips & live counters
+        win._txt_local_allow_input.setText("Public Statute\nAcme Clause")
+        win._add_local_allow_from_input()
+        assert win._active_session.local_allowlist == ["Public Statute", "Acme Clause"]
+        assert win._lbl_local_allow_count.text() == "2"
+        win._remove_local_allow_term(0)
+        assert win._active_session.local_allowlist == ["Acme Clause"]
+        assert win._lbl_local_allow_count.text() == "1"
+        win._clear_local_allowlist()
+        assert win._active_session.local_allowlist == []
+        assert win._lbl_local_allow_count.text() == "0"
+
         # Verify Gear Icon Global Settings dialog has Maximize button enabled & 5 sections!
         gear_dlg = GlobalSettingsDialog(
             policy=win._global_policy,

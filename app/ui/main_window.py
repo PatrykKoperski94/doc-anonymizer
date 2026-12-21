@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QPoint, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QFontMetrics, QIcon, QMouseEvent, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -26,6 +26,8 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QInputDialog,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -291,6 +293,127 @@ class _TableTopBar(QWidget):
             self.browse_files_requested.emit()
         elif chosen == act_folder:
             self.browse_folder_requested.emit()
+
+
+class _FlowLayout(QLayout):
+    """Lightweight wrapping flow layout for removable keep-visible pill chips."""
+
+    def __init__(self, parent: Optional[QWidget] = None, h_spacing: int = 6, v_spacing: int = 6) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._h_space = h_spacing
+        self._v_space = v_spacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item: QLayoutItem) -> None:  # type: ignore[override]
+        self._items.append(item)
+
+    def count(self) -> int:  # type: ignore[override]
+        return len(self._items)
+
+    def itemAt(self, index: int) -> Optional[QLayoutItem]:  # type: ignore[override]
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> Optional[QLayoutItem]:  # type: ignore[override]
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:  # type: ignore[override]
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # type: ignore[override]
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # type: ignore[override]
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:  # type: ignore[override]
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:  # type: ignore[override]
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:  # type: ignore[override]
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        size += QSize(m.left() + m.right(), m.top() + m.bottom())
+        return size
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x = eff.x()
+        y = eff.y()
+        line_h = 0
+        for item in self._items:
+            sz = item.sizeHint()
+            next_x = x + sz.width() + self._h_space
+            if next_x - self._h_space > eff.right() and line_h > 0:
+                x = eff.x()
+                y += line_h + self._v_space
+                next_x = x + sz.width() + self._h_space
+                line_h = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), sz))
+            x = next_x
+            line_h = max(line_h, sz.height())
+        return y + line_h - rect.y() + m.bottom()
+
+
+_LOGO_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
+
+
+class _LogoDropPanel(QFrame):
+    """Section panel that accepts dropped logo/screenshot images directly."""
+
+    images_dropped = Signal(list)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("sectionPanel")
+        self.setAcceptDrops(True)
+
+    def _set_drag_active(self, active: bool) -> None:
+        self.setProperty("dragActive", "true" if active else "false")
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def _extract_image_paths(self, event) -> list[Path]:
+        if not event.mimeData().hasUrls():
+            return []
+        paths: list[Path] = []
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                p = Path(url.toLocalFile())
+                if p.is_file() and p.suffix.lower() in _LOGO_IMAGE_EXTS:
+                    paths.append(p)
+        return paths
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
+        if self._extract_image_paths(event):
+            self._set_drag_active(True)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # type: ignore[override]
+        self._set_drag_active(False)
+        event.accept()
+
+    def dropEvent(self, event: QDropEvent) -> None:  # type: ignore[override]
+        self._set_drag_active(False)
+        paths = self._extract_image_paths(event)
+        if paths:
+            event.acceptProposedAction()
+            self.images_dropped.emit(paths)
+        else:
+            event.ignore()
 
 
 _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
@@ -652,6 +775,7 @@ class MainWindow(QMainWindow):
         self._scan_live_detail: str = ""
         self._row_stage_text: dict[int, str] = {}
         self._spinner_idx: int = 0
+        self._session_rules_dirty: bool = False
 
         self._heartbeat_timer = QTimer(self)
         self._heartbeat_timer.setInterval(150)
@@ -996,86 +1120,184 @@ class MainWindow(QMainWindow):
     def _build_session_rules_tab(self) -> QWidget:
         tab = QWidget()
         lay = QVBoxLayout(tab)
-        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setContentsMargins(16, 12, 16, 12)
         lay.setSpacing(12)
 
-        hdr = QHBoxLayout()
-        title = QLabel(tr("Rules for This Session"))
-        title.setObjectName("pageTitle")
-        badge = QLabel(tr("Applies Only to This Session"))
-        badge.setObjectName("scopeBadgeLocal")
-        hdr.addWidget(title)
-        hdr.addWidget(badge)
-        hdr.addStretch(1)
-        lay.addLayout(hdr)
-
-        sub = QLabel(
-            tr(
-                "Add phrases or topics to hide only inside this session. "
-                "Click 'Promote to Global' on any rule if you want it to apply to all future sessions."
-            )
+        # Compact 1-line context strip (no repetitive titles or heavy badges)
+        top_strip = QHBoxLayout()
+        top_strip.setSpacing(10)
+        lbl_ctx = QLabel(
+            tr("Extra phrases, logos, and exceptions for this session only — global rules remain active.")
         )
-        sub.setObjectName("mutedLabel")
-        sub.setWordWrap(True)
-        lay.addWidget(sub)
+        lbl_ctx.setObjectName("mutedLabel")
+        lbl_ctx.setWordWrap(True)
+        btn_open_global = QPushButton(tr("⚙ Global Settings"))
+        btn_open_global.setObjectName("subtleLinkBtn")
+        btn_open_global.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_open_global.clicked.connect(self._open_global_settings)
+        top_strip.addWidget(lbl_ctx, 1, Qt.AlignmentFlag.AlignVCenter)
+        top_strip.addWidget(btn_open_global, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addLayout(top_strip)
 
-        bar = QHBoxLayout()
-        btn_add = QPushButton(tr("+ Add Session Rule"))
-        btn_add.setObjectName("primaryBtn")
-        btn_add.clicked.connect(self._add_local_rule)
-        btn_apply = QPushButton(tr("Apply Rules to Documents"))
-        btn_apply.clicked.connect(self._reapply_rules_fast)
-        bar.addWidget(btn_add)
-        bar.addStretch(1)
-        bar.addWidget(btn_apply)
-        lay.addLayout(bar)
+        # Ergonomic 2-column workspace: Left = Phrases & Topics (56%), Right = Logos + Always Keep Visible (44%)
+        cols = QHBoxLayout()
+        cols.setSpacing(14)
 
-        # Card-based Session Rules list (zero cramped spreadsheet!)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        # --- LEFT PANEL: Phrases & Topics to Hide ---
+        phrases_panel = QFrame()
+        phrases_panel.setObjectName("sectionPanel")
+        pl = QVBoxLayout(phrases_panel)
+        pl.setContentsMargins(14, 12, 14, 12)
+        pl.setSpacing(10)
+
+        p_hdr = QHBoxLayout()
+        p_hdr.setSpacing(8)
+        lbl_p_title = QLabel(tr("Phrases & Topics to Hide"))
+        lbl_p_title.setObjectName("cardTitle")
+        self._lbl_local_rules_count = QLabel("0")
+        self._lbl_local_rules_count.setObjectName("countPill")
+        btn_add_rule = QPushButton(tr("+ Add Rule"))
+        btn_add_rule.setObjectName("compactPrimaryBtn")
+        btn_add_rule.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_add_rule.clicked.connect(self._add_local_rule)
+        p_hdr.addWidget(lbl_p_title, 0, Qt.AlignmentFlag.AlignVCenter)
+        p_hdr.addWidget(self._lbl_local_rules_count, 0, Qt.AlignmentFlag.AlignVCenter)
+        p_hdr.addStretch(1)
+        p_hdr.addWidget(btn_add_rule, 0, Qt.AlignmentFlag.AlignVCenter)
+        pl.addLayout(p_hdr)
+
+        p_div = QFrame()
+        p_div.setObjectName("panelDivider")
+        pl.addWidget(p_div)
+
+        rules_scroll = QScrollArea()
+        rules_scroll.setObjectName("transparentScroll")
+        rules_scroll.setWidgetResizable(True)
+        rules_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         self._local_cards_host = QWidget()
         self._local_cards_lay = QVBoxLayout(self._local_cards_host)
-        self._local_cards_lay.setContentsMargins(0, 0, 6, 0)
-        self._local_cards_lay.setSpacing(10)
-        scroll.setWidget(self._local_cards_host)
-        lay.addWidget(scroll, 2)
+        self._local_cards_lay.setContentsMargins(0, 2, 4, 2)
+        self._local_cards_lay.setSpacing(8)
+        rules_scroll.setWidget(self._local_cards_host)
+        pl.addWidget(rules_scroll, 1)
+        cols.addWidget(phrases_panel, 13)
 
-        # Session-Scoped Logos & Screenshots section
-        logo_box = QGroupBox(tr("Logos && Screenshots for This Session"))
-        ll = QVBoxLayout(logo_box)
-        ll.setSpacing(8)
-        logo_bar = QHBoxLayout()
-        btn_up_logo = QPushButton(tr("+ Upload Screenshot..."))
+        # --- RIGHT COLUMN: Logos & Visual Stamps (top) + Always Keep Visible (bottom) ---
+        right_col = QVBoxLayout()
+        right_col.setSpacing(12)
+
+        # Top-Right: Logos & Visual Stamps (supports drag-and-drop images directly!)
+        logos_panel = _LogoDropPanel()
+        logos_panel.images_dropped.connect(self._drop_local_logos)
+        ll = QVBoxLayout(logos_panel)
+        ll.setContentsMargins(14, 12, 14, 12)
+        ll.setSpacing(10)
+
+        l_hdr = QHBoxLayout()
+        l_hdr.setSpacing(6)
+        lbl_l_title = QLabel(tr("Logos & Visual Stamps"))
+        lbl_l_title.setObjectName("cardTitle")
+        self._lbl_local_logos_count = QLabel("0")
+        self._lbl_local_logos_count.setObjectName("countPill")
+        btn_up_logo = QPushButton(tr("+ Upload"))
+        btn_up_logo.setObjectName("compactBtn")
+        btn_up_logo.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_up_logo.setToolTip(tr("Select Logo or Screenshot Image"))
         btn_up_logo.clicked.connect(self._upload_local_logo)
-        btn_paste_logo = QPushButton(tr("📋 Paste Screenshot"))
+        btn_paste_logo = QPushButton(tr("📋 Paste"))
+        btn_paste_logo.setObjectName("compactBtn")
+        btn_paste_logo.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_paste_logo.setToolTip(tr("Paste a screenshot from clipboard (e.g. captured with Win+Shift+S)"))
         btn_paste_logo.clicked.connect(self._paste_local_logo)
-        logo_bar.addWidget(btn_up_logo)
-        logo_bar.addWidget(btn_paste_logo)
-        logo_bar.addStretch(1)
-        ll.addLayout(logo_bar)
+        l_hdr.addWidget(lbl_l_title, 0, Qt.AlignmentFlag.AlignVCenter)
+        l_hdr.addWidget(self._lbl_local_logos_count, 0, Qt.AlignmentFlag.AlignVCenter)
+        l_hdr.addStretch(1)
+        l_hdr.addWidget(btn_up_logo, 0, Qt.AlignmentFlag.AlignVCenter)
+        l_hdr.addWidget(btn_paste_logo, 0, Qt.AlignmentFlag.AlignVCenter)
+        ll.addLayout(l_hdr)
+
+        l_div = QFrame()
+        l_div.setObjectName("panelDivider")
+        ll.addWidget(l_div)
 
         logo_scroll = QScrollArea()
+        logo_scroll.setObjectName("transparentScroll")
         logo_scroll.setWidgetResizable(True)
         logo_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        logo_scroll.setMaximumHeight(165)
         self._local_logos_host = QWidget()
         self._local_logos_lay = QVBoxLayout(self._local_logos_host)
-        self._local_logos_lay.setContentsMargins(0, 0, 4, 0)
-        self._local_logos_lay.setSpacing(6)
+        self._local_logos_lay.setContentsMargins(0, 2, 4, 2)
+        self._local_logos_lay.setSpacing(8)
         logo_scroll.setWidget(self._local_logos_host)
-        ll.addWidget(logo_scroll)
-        lay.addWidget(logo_box, 1)
+        ll.addWidget(logo_scroll, 1)
+        right_col.addWidget(logos_panel, 55)
 
-        allow_box = QGroupBox(tr("Always Keep Visible in This Session (one per line)"))
-        al = QVBoxLayout(allow_box)
-        self._txt_local_allow = QPlainTextEdit()
-        self._txt_local_allow.setMaximumHeight(90)
-        self._txt_local_allow.setPlaceholderText(tr("Words or phrases to keep visible in this session"))
-        self._txt_local_allow.textChanged.connect(self._on_local_allow_changed)
-        al.addWidget(self._txt_local_allow)
-        lay.addWidget(allow_box, 0)
+        # Bottom-Right: Always Keep Visible (interactive quick-add input + wrapping pill chips)
+        allow_panel = QFrame()
+        allow_panel.setObjectName("sectionPanel")
+        al = QVBoxLayout(allow_panel)
+        al.setContentsMargins(14, 12, 14, 12)
+        al.setSpacing(10)
+
+        a_hdr = QHBoxLayout()
+        a_hdr.setSpacing(8)
+        lbl_a_title = QLabel(tr("Always Keep Visible"))
+        lbl_a_title.setObjectName("cardTitle")
+        self._lbl_local_allow_count = QLabel("0")
+        self._lbl_local_allow_count.setObjectName("countPill")
+        self._btn_clear_local_allow = QPushButton(tr("Clear All"))
+        self._btn_clear_local_allow.setObjectName("subtleLinkBtn")
+        self._btn_clear_local_allow.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_clear_local_allow.setVisible(False)
+        self._btn_clear_local_allow.clicked.connect(self._clear_local_allowlist)
+        a_hdr.addWidget(lbl_a_title, 0, Qt.AlignmentFlag.AlignVCenter)
+        a_hdr.addWidget(self._lbl_local_allow_count, 0, Qt.AlignmentFlag.AlignVCenter)
+        a_hdr.addStretch(1)
+        a_hdr.addWidget(self._btn_clear_local_allow, 0, Qt.AlignmentFlag.AlignVCenter)
+        al.addLayout(a_hdr)
+
+        a_div = QFrame()
+        a_div.setObjectName("panelDivider")
+        al.addWidget(a_div)
+
+        add_allow_row = QHBoxLayout()
+        add_allow_row.setSpacing(8)
+        self._txt_local_allow_input = QLineEdit()
+        self._txt_local_allow_input.setPlaceholderText(tr("Type a word or phrase and press Enter..."))
+        self._txt_local_allow_input.returnPressed.connect(self._add_local_allow_from_input)
+        btn_add_allow = QPushButton(tr("+ Add"))
+        btn_add_allow.setObjectName("compactBtn")
+        btn_add_allow.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_add_allow.clicked.connect(self._add_local_allow_from_input)
+        add_allow_row.addWidget(self._txt_local_allow_input, 1)
+        add_allow_row.addWidget(btn_add_allow, 0)
+        al.addLayout(add_allow_row)
+
+        allow_scroll = QScrollArea()
+        allow_scroll.setObjectName("transparentScroll")
+        allow_scroll.setWidgetResizable(True)
+        allow_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self._local_allow_chips_host = QWidget()
+        self._local_allow_chips_lay = _FlowLayout(self._local_allow_chips_host, h_spacing=6, v_spacing=6)
+        allow_scroll.setWidget(self._local_allow_chips_host)
+        al.addWidget(allow_scroll, 1)
+        right_col.addWidget(allow_panel, 45)
+
+        cols.addLayout(right_col, 10)
+        lay.addLayout(cols, 1)
+
+        # Unified Bottom Action Bar (mirrors the Documents tab bottom bar)
+        bot = QHBoxLayout()
+        bot.setSpacing(10)
+        self._lbl_session_rules_summary = QLabel("")
+        self._lbl_session_rules_summary.setObjectName("mutedLabel")
+        self._btn_apply_session_rules = QPushButton(tr("Apply Rules to Documents"))
+        self._btn_apply_session_rules.setObjectName("primaryBtn")
+        self._btn_apply_session_rules.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_apply_session_rules.clicked.connect(self._reapply_rules_fast)
+        bot.addWidget(self._lbl_session_rules_summary, 1, Qt.AlignmentFlag.AlignVCenter)
+        bot.addWidget(self._btn_apply_session_rules, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addLayout(bot)
         return tab
 
     # ------------------------------------------------------------------
@@ -1120,6 +1342,7 @@ class MainWindow(QMainWindow):
         if loaded is None:
             return
         self._active_session = loaded
+        self._session_rules_dirty = False
         self._sync_workspace_from_session(loaded)
         self._main_stack.setCurrentIndex(2)
         self._txt_sess_name.clearFocus()
@@ -1283,13 +1506,12 @@ class MainWindow(QMainWindow):
         if self._main_stack.currentIndex() == 2:
             self._title_bar.set_center_title(session.name)
 
-        self._txt_local_allow.blockSignals(True)
-        self._txt_local_allow.setPlainText("\n".join(session.local_allowlist))
-        self._txt_local_allow.blockSignals(False)
-
+        self._txt_local_allow_input.clear()
         self._refresh_files_table()
         self._rebuild_local_rule_cards()
         self._rebuild_local_logo_cards()
+        self._rebuild_local_allow_chips()
+        self._update_session_rules_summary()
         self._update_action_buttons()
 
     def _save_active_session(self) -> None:
@@ -1318,6 +1540,37 @@ class MainWindow(QMainWindow):
             self._active_session.name = name
             self._save_active_session()
 
+    def _mark_session_rules_dirty(self) -> None:
+        if self._active_session and any(d.pages for d in self._active_session.documents):
+            self._session_rules_dirty = True
+        self._update_session_rules_summary()
+
+    def _update_session_rules_summary(self) -> None:
+        if self._active_session is None:
+            self._lbl_local_rules_count.setText("0")
+            self._lbl_local_logos_count.setText("0")
+            self._lbl_local_allow_count.setText("0")
+            self._btn_clear_local_allow.setVisible(False)
+            self._lbl_session_rules_summary.setText("")
+            return
+
+        r_cnt = len(self._active_session.local_rules)
+        l_cnt = len(self._active_session.local_logo_templates)
+        e_cnt = len(self._active_session.local_allowlist)
+        self._lbl_local_rules_count.setText(str(r_cnt))
+        self._lbl_local_logos_count.setText(str(l_cnt))
+        self._lbl_local_allow_count.setText(str(e_cnt))
+        self._btn_clear_local_allow.setVisible(e_cnt > 0)
+
+        base = tr("{r} rules • {l} logos • {e} exceptions", r=r_cnt, l=l_cnt, e=e_cnt)
+        if self._session_rules_dirty:
+            cue = tr("Click Apply to update documents")
+            self._lbl_session_rules_summary.setText(f"{base}   •   {cue}")
+            self._lbl_session_rules_summary.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: 600;")
+        else:
+            self._lbl_session_rules_summary.setText(base)
+            self._lbl_session_rules_summary.setStyleSheet("")
+
     # ------------------------------------------------------------------
     # Session-Scoped Rule Cards + Promote to Global
     # ------------------------------------------------------------------
@@ -1329,16 +1582,33 @@ class MainWindow(QMainWindow):
                 item.widget().deleteLater()
 
         if self._active_session is None or not self._active_session.local_rules:
-            empty = QLabel(
-                tr(
-                    "No session-specific rules yet. Click '+ Add Session Rule' to add phrases or topics for this session only."
-                )
+            empty_wrap = QWidget()
+            empty_wrap.setStyleSheet("background: transparent;")
+            el = QVBoxLayout(empty_wrap)
+            el.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            el.setContentsMargins(24, 36, 24, 36)
+            el.setSpacing(8)
+
+            badge = QLabel("Aa")
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setFixedSize(44, 44)
+            badge.setStyleSheet(
+                "background-color: #1e293b; color: #60a5fa; border: 1px solid #334155;"
+                "border-radius: 11px; font-size: 17px; font-weight: 700;"
             )
-            empty.setObjectName("mutedLabel")
-            empty.setWordWrap(True)
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty.setContentsMargins(16, 26, 16, 26)
-            self._local_cards_lay.addWidget(empty)
+            lbl_t = QLabel(tr("No custom phrase rules yet"))
+            lbl_t.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl_t.setStyleSheet("color: #e2e8f0; font-size: 14px; font-weight: 600;")
+            lbl_s = QLabel(tr("Hide extra words, wildcard templates, or topics in this session."))
+            lbl_s.setObjectName("mutedLabel")
+            lbl_s.setWordWrap(True)
+            lbl_s.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            el.addWidget(badge, 0, Qt.AlignmentFlag.AlignHCenter)
+            el.addWidget(lbl_t)
+            el.addWidget(lbl_s)
+            self._local_cards_lay.addStretch(1)
+            self._local_cards_lay.addWidget(empty_wrap)
             self._local_cards_lay.addStretch(1)
             return
 
@@ -1350,17 +1620,18 @@ class MainWindow(QMainWindow):
         card = QFrame()
         card.setObjectName("card")
         row = QHBoxLayout(card)
-        row.setContentsMargins(14, 12, 14, 12)
-        row.setSpacing(12)
+        row.setContentsMargins(12, 10, 10, 10)
+        row.setSpacing(10)
 
         cb = QCheckBox("")
         cb.setChecked(rule.enabled)
         cb.toggled.connect(lambda checked, i=idx: self._toggle_local_rule(i, checked))
-        row.addWidget(cb, alignment=Qt.AlignmentFlag.AlignTop)
+        row.addWidget(cb, 0, Qt.AlignmentFlag.AlignTop)
 
         info = QVBoxLayout()
         info.setSpacing(4)
         top = QHBoxLayout()
+        top.setSpacing(6)
         lbl_name = QLabel(localize_rule_name(rule.name))
         lbl_name.setObjectName("cardTitle")
         p_mode = QLabel(tr(_FRIENDLY_MODE_LABELS.get(rule.mode, rule.mode.value)))
@@ -1382,30 +1653,109 @@ class MainWindow(QMainWindow):
         info.addWidget(lbl_p)
         row.addLayout(info, 1)
 
-        btn_promote = QPushButton(tr("↑ Make Global"))
+        btn_promote = QPushButton(tr("↑ Global"))
+        btn_promote.setObjectName("compactBtn")
+        btn_promote.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_promote.setToolTip(tr("Copy this rule into Global Settings so it applies to all future sessions"))
-        btn_edit = QPushButton(tr("Edit"))
-        btn_del = QPushButton(tr("Delete"))
         btn_promote.clicked.connect(lambda _=False, i=idx: self._promote_local_rule(i))
+
+        btn_edit = QPushButton("✎")
+        btn_edit.setObjectName("iconBtn")
+        btn_edit.setFixedSize(30, 30)
+        btn_edit.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_edit.setToolTip(tr("Edit"))
         btn_edit.clicked.connect(lambda _=False, i=idx: self._edit_local_rule(i))
+
+        btn_del = QPushButton()
+        btn_del.setObjectName("iconBtn")
+        btn_del.setIcon(self._ico_trash)
+        btn_del.setIconSize(QSize(16, 16))
+        btn_del.setFixedSize(30, 30)
+        btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_del.setToolTip(tr("Delete"))
         btn_del.clicked.connect(lambda _=False, i=idx: self._delete_local_rule(i))
-        row.addWidget(btn_promote)
-        row.addWidget(btn_edit)
-        row.addWidget(btn_del)
+
+        row.addWidget(btn_promote, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(btn_edit, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(btn_del, 0, Qt.AlignmentFlag.AlignVCenter)
         return card
 
     def _toggle_local_rule(self, idx: int, enabled: bool) -> None:
         if self._active_session and 0 <= idx < len(self._active_session.local_rules):
             self._active_session.local_rules[idx].enabled = enabled
             self._session_store.save_session(self._active_session)
+            self._mark_session_rules_dirty()
 
-    def _on_local_allow_changed(self) -> None:
+    # ------------------------------------------------------------------
+    # Session-Scoped Keep-Visible Exceptions (Interactive Pill Chips)
+    # ------------------------------------------------------------------
+
+    def _rebuild_local_allow_chips(self) -> None:
+        while self._local_allow_chips_lay.count():
+            item = self._local_allow_chips_lay.takeAt(0)
+            if item and item.widget():
+                item.widget().deleteLater()
+
+        terms = self._active_session.local_allowlist if self._active_session else []
+        if not terms:
+            lbl_empty = QLabel(tr("Words listed here will never be hidden in this session."))
+            lbl_empty.setObjectName("mutedLabel")
+            lbl_empty.setWordWrap(True)
+            lbl_empty.setContentsMargins(2, 6, 2, 6)
+            self._local_allow_chips_lay.addWidget(lbl_empty)
+            return
+
+        for idx, term in enumerate(terms):
+            chip = QFrame()
+            chip.setObjectName("allowChip")
+            cl = QHBoxLayout(chip)
+            cl.setContentsMargins(10, 3, 5, 3)
+            cl.setSpacing(4)
+            lbl = QLabel(term)
+            lbl.setStyleSheet("font-size: 12px; color: #e2e8f0;")
+            btn_x = QPushButton("×")
+            btn_x.setObjectName("chipRemoveBtn")
+            btn_x.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_x.setToolTip(tr("Remove"))
+            btn_x.clicked.connect(lambda _=False, i=idx: self._remove_local_allow_term(i))
+            cl.addWidget(lbl)
+            cl.addWidget(btn_x)
+            self._local_allow_chips_lay.addWidget(chip)
+
+    def _add_local_allow_from_input(self) -> None:
         if self._active_session is None:
             return
-        self._active_session.local_allowlist = [
-            line.strip() for line in self._txt_local_allow.toPlainText().splitlines() if line.strip()
-        ]
-        self._session_store.save_session(self._active_session)
+        raw = self._txt_local_allow_input.text().strip()
+        if not raw:
+            return
+        # Support pasting multi-line text directly into the quick-add field
+        existing_lower = {t.lower() for t in self._active_session.local_allowlist}
+        added = False
+        for part in raw.splitlines():
+            clean = part.strip()
+            if clean and clean.lower() not in existing_lower:
+                self._active_session.local_allowlist.append(clean)
+                existing_lower.add(clean.lower())
+                added = True
+        self._txt_local_allow_input.clear()
+        if added:
+            self._session_store.save_session(self._active_session)
+            self._rebuild_local_allow_chips()
+            self._mark_session_rules_dirty()
+
+    def _remove_local_allow_term(self, idx: int) -> None:
+        if self._active_session and 0 <= idx < len(self._active_session.local_allowlist):
+            self._active_session.local_allowlist.pop(idx)
+            self._session_store.save_session(self._active_session)
+            self._rebuild_local_allow_chips()
+            self._mark_session_rules_dirty()
+
+    def _clear_local_allowlist(self) -> None:
+        if self._active_session and self._active_session.local_allowlist:
+            self._active_session.local_allowlist.clear()
+            self._session_store.save_session(self._active_session)
+            self._rebuild_local_allow_chips()
+            self._mark_session_rules_dirty()
 
     def _add_local_rule(self) -> None:
         if self._active_session is None:
@@ -1415,6 +1765,7 @@ class MainWindow(QMainWindow):
         dlg.setWindowTitle(tr("Add Rule for This Session"))
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._active_session.local_rules.append(dlg.build_rule(enabled=True))
+            self._mark_session_rules_dirty()
             self._save_active_session()
 
     def _edit_local_rule(self, idx: int) -> None:
@@ -1426,12 +1777,14 @@ class MainWindow(QMainWindow):
         dlg.setWindowTitle(tr("Edit Session Rule"))
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._active_session.local_rules[idx] = dlg.build_rule(enabled=existing.enabled)
+            self._mark_session_rules_dirty()
             self._save_active_session()
 
     def _delete_local_rule(self, idx: int) -> None:
         if self._active_session is None or not (0 <= idx < len(self._active_session.local_rules)):
             return
         self._active_session.local_rules.pop(idx)
+        self._mark_session_rules_dirty()
         self._save_active_session()
 
     def _promote_local_rule(self, idx: int) -> None:
@@ -1464,14 +1817,27 @@ class MainWindow(QMainWindow):
                 item.widget().deleteLater()
 
         if self._active_session is None or not self._active_session.local_logo_templates:
-            empty = QLabel(
-                tr("No session logos yet. Upload or paste a logo screenshot to hide matching visuals in this session.")
+            drop_btn = QPushButton(tr("Drop a logo image here, upload a file, or paste a screenshot (Win+Shift+S)"))
+            drop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            drop_btn.setStyleSheet(
+                "QPushButton {"
+                "  background-color: rgba(15, 23, 42, 0.45);"
+                "  border: 1.5px dashed #334155;"
+                "  border-radius: 10px;"
+                "  color: #94a3b8;"
+                "  font-size: 12px;"
+                "  font-weight: 400;"
+                "  padding: 22px 16px;"
+                "}"
+                "QPushButton:hover {"
+                "  border-color: #60a5fa;"
+                "  color: #e2e8f0;"
+                "  background-color: rgba(30, 58, 95, 0.35);"
+                "}"
             )
-            empty.setObjectName("mutedLabel")
-            empty.setWordWrap(True)
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty.setContentsMargins(10, 14, 10, 14)
-            self._local_logos_lay.addWidget(empty)
+            drop_btn.clicked.connect(self._upload_local_logo)
+            self._local_logos_lay.addStretch(1)
+            self._local_logos_lay.addWidget(drop_btn)
             self._local_logos_lay.addStretch(1)
             return
 
@@ -1483,37 +1849,75 @@ class MainWindow(QMainWindow):
         card = QFrame()
         card.setObjectName("card")
         row = QHBoxLayout(card)
-        row.setContentsMargins(10, 6, 10, 6)
+        row.setContentsMargins(10, 8, 8, 8)
         row.setSpacing(10)
 
         chk = QCheckBox("")
         chk.setChecked(tmpl.enabled)
         chk.toggled.connect(lambda checked, i=idx: self._toggle_local_logo(i, checked))
-        row.addWidget(chk)
+        row.addWidget(chk, 0, Qt.AlignmentFlag.AlignVCenter)
 
         thumb = QLabel()
-        thumb.setFixedSize(64, 42)
+        thumb.setFixedSize(58, 38)
         thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         thumb.setStyleSheet(
             "background-color: #f8fafc; border: 1px solid #334155; border-radius: 5px; padding: 2px;"
         )
-        pm = qpixmap_from_logo_b64(tmpl.image_b64, 58, 36)
+        pm = qpixmap_from_logo_b64(tmpl.image_b64, 52, 32)
         if not pm.isNull():
             thumb.setPixmap(pm)
-        row.addWidget(thumb)
+        row.addWidget(thumb, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        lbl = QLabel(f"<b>{tmpl.name}</b>  <span style='color:#94a3b8;'>({tmpl.width_px}×{tmpl.height_px} px)</span>")
-        row.addWidget(lbl, 1)
+        zone_map = {
+            "header": tr("Header"),
+            "footer": tr("Footer"),
+            "header_footer": tr("Header & Footer"),
+            "full": tr("Full Page"),
+        }
+        zone_lbl = zone_map.get(getattr(tmpl, "zone", "full"), tr("Full Page"))
+        info = QVBoxLayout()
+        info.setSpacing(2)
+        lbl_name = QLabel(tmpl.name)
+        lbl_name.setStyleSheet("font-size: 13px; font-weight: 600; color: #f1f5f9;")
+        lbl_meta = QLabel(f"{tmpl.width_px}×{tmpl.height_px} px  •  {zone_lbl}")
+        lbl_meta.setObjectName("mutedLabel")
+        info.addWidget(lbl_name)
+        info.addWidget(lbl_meta)
+        row.addLayout(info, 1)
 
-        btn_prom = QPushButton(tr("Save Globally"))
+        btn_prom = QPushButton(tr("↑ Global"))
+        btn_prom.setObjectName("compactBtn")
+        btn_prom.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_prom.setToolTip(tr("Copy this logo rule into Global Settings so it applies to all future sessions"))
         btn_prom.clicked.connect(lambda _=False, i=idx: self._promote_local_logo(i))
-        btn_del = QPushButton(tr("Remove"))
-        btn_del.setObjectName("dangerBtn")
+
+        btn_del = QPushButton()
+        btn_del.setObjectName("iconBtn")
+        btn_del.setIcon(self._ico_trash)
+        btn_del.setIconSize(QSize(16, 16))
+        btn_del.setFixedSize(30, 30)
+        btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_del.setToolTip(tr("Remove"))
         btn_del.clicked.connect(lambda _=False, i=idx: self._delete_local_logo(i))
-        row.addWidget(btn_prom)
-        row.addWidget(btn_del)
+
+        row.addWidget(btn_prom, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(btn_del, 0, Qt.AlignmentFlag.AlignVCenter)
         return card
+
+    def _drop_local_logos(self, paths: list[Path]) -> None:
+        if self._active_session is None or not paths:
+            return
+        added = 0
+        for p in paths:
+            try:
+                tmpl = file_to_logo_template(p, name=p.stem)
+                self._active_session.local_logo_templates.append(tmpl)
+                added += 1
+            except Exception as exc:
+                QMessageBox.warning(self, tr("Invalid Image"), tr("Could not read image:\n{exc}", exc=exc))
+        if added:
+            self._mark_session_rules_dirty()
+            self._save_active_session()
 
     def _upload_local_logo(self) -> None:
         if self._active_session is None:
@@ -1541,6 +1945,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, tr("Invalid Image"), tr("Could not read image:\n{exc}", exc=exc))
             return
         self._active_session.local_logo_templates.append(tmpl)
+        self._mark_session_rules_dirty()
         self._save_active_session()
 
     def _paste_local_logo(self) -> None:
@@ -1565,16 +1970,19 @@ class MainWindow(QMainWindow):
             return
         tmpl = pil_image_to_logo_template(pil_image_from_qimage(qimg), name=name.strip() or default_name)
         self._active_session.local_logo_templates.append(tmpl)
+        self._mark_session_rules_dirty()
         self._save_active_session()
 
     def _toggle_local_logo(self, idx: int, enabled: bool) -> None:
         if self._active_session and 0 <= idx < len(self._active_session.local_logo_templates):
             self._active_session.local_logo_templates[idx].enabled = enabled
             self._session_store.save_session(self._active_session)
+            self._mark_session_rules_dirty()
 
     def _delete_local_logo(self, idx: int) -> None:
         if self._active_session and 0 <= idx < len(self._active_session.local_logo_templates):
             self._active_session.local_logo_templates.pop(idx)
+            self._mark_session_rules_dirty()
             self._save_active_session()
 
     def _promote_local_logo(self, idx: int) -> None:
@@ -1866,6 +2274,8 @@ class MainWindow(QMainWindow):
                 tr("Click 'Analyze Documents' once before re-scanning with rules."),
             )
             return
+        self._session_rules_dirty = False
+        self._update_session_rules_summary()
         # Switch to Documents tab so the user immediately sees the progress bar and scanning status.
         self._session_tabs.setCurrentIndex(0)
         self._enqueue_or_start_job(

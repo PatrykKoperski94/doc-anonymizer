@@ -1104,6 +1104,36 @@ PL_TRANSLATIONS: dict[str, str] = {
         "⬇ Przeciągnij i upuść pliki lub foldery bezpośrednio na tabelę"
     ),
     "+ Add Documents": "+ Dodaj dokumenty",
+    # --- Redesigned Session Rules Workspace ---
+    "Extra phrases, logos, and exceptions for this session only — global rules remain active.": (
+        "Dodatkowe frazy, logotypy i wyjątki tylko dla tej sesji — reguły globalne pozostają aktywne."
+    ),
+    "⚙ Global Settings": "⚙ Ustawienia globalne",
+    "Phrases & Topics to Hide": "Frazy i tematy do ukrycia",
+    "No custom phrase rules yet": "Brak własnych reguł fraz",
+    "Hide extra words, wildcard templates, or topics in this session.": (
+        "Ukrywaj dodatkowe słowa, szablony lub tematy w tej sesji."
+    ),
+    "↑ Global": "↑ Globalna",
+    "Logos & Visual Stamps": "Logotypy i pieczęcie",
+    "+ Upload": "+ Wgraj",
+    "📋 Paste": "📋 Wklej",
+    "Drop a logo image here, upload a file, or paste a screenshot (Win+Shift+S)": (
+        "Upuść tutaj obraz logo, wgraj plik lub wklej zrzut ekranu (Win+Shift+S)"
+    ),
+    "Always Keep Visible": "Zawsze zostawiaj widoczne",
+    "Clear All": "Wyczyść",
+    "Type a word or phrase and press Enter...": "Wpisz słowo lub frazę i naciśnij Enter...",
+    "+ Add": "+ Dodaj",
+    "Words listed here will never be hidden in this session.": (
+        "Słowa z tej listy nigdy nie zostaną ukryte w tej sesji."
+    ),
+    "{r} rules • {l} logos • {e} exceptions": "Reguły: {r} • Logotypy: {l} • Wyjątki: {e}",
+    "Click Apply to update documents": "Kliknij Zastosuj, aby zaktualizować dokumenty",
+    "Header": "Nagłówek",
+    "Footer": "Stopka",
+    "Header & Footer": "Nagłówek i stopka",
+    "Full Page": "Cała strona",
 }
 
 
